@@ -1,0 +1,798 @@
+"use strict";
+
+const BOARD_W = 676, BOARD_H = 380;
+const AREA = { x: 14, y: 10, w: 648, h: 360 };
+const BASE_TICK_MS = 320;
+const SPEEDS = [0.5, 1, 2, 4];
+const SIDE = {
+  a: { color: "#91B5FA", deep: "#769EE3", bar: "#8FB4F9", label: "AZURE", mirrored: false },
+  b: { color: "#ED93A4", deep: "#B76C83", bar: "#D794A5", label: "BURGUNDY", mirrored: true },
+};
+const GRASS = ["#273D31", "#293E30", "#2B4133", "#293F32"];
+const KINDS = ["tower", "mud", "wall"];
+
+const S = {
+  cfg: null,
+  state: null,
+  prev: null,
+  running: false,
+  inflight: false,
+  speedIdx: 1,
+  animStart: 0,
+  lastStepAt: 0,
+  sel: { a: "tower", b: null },
+  activeSide: "a",
+  hover: { a: null, b: null },
+  checkCache: new Map(),
+  fx: [],
+  show: { explored: true, path: true, ranges: true },
+  lastDuel: null,
+  benchKey: "",
+  toastTimer: 0,
+};
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const pad = (n, w) => String(n).padStart(w, "0");
+const tickMs = () => BASE_TICK_MS / SPEEDS[S.speedIdx];
+
+async function api(route, body) {
+  const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  const res = await fetch(`/api/${route}`, opt);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function setState(next) {
+  S.prev = S.state;
+  S.state = next;
+  S.checkCache.clear();
+  if (next.phase === "over" && next.winner) S.lastDuel = { winner: next.winner, a: next.boards.a.lives, b: next.boards.b.lives };
+  renderHud();
+  maybeBenchmark();
+}
+
+const SPRITES = {
+  tower: {
+    px: [
+      "s.ss..ss.s",
+      "ssssssssss",
+      ".bbbbbbbb.",
+      ".bccccccb.",
+      ".bcwwwwcb.",
+      ".bcwggwcb.",
+      ".bccccccb.",
+      ".bbbbbbbb.",
+      "..bccccb..",
+      "..bcsscb..",
+      "..bccccb..",
+      "..bccccb..",
+      "..bcsscb..",
+      "..bccccb..",
+      ".abbbbbba.",
+      "aaaaaaaaaa",
+    ],
+    pal: { a: "#2D3631", b: "#828675", c: "#5d625c", w: "#1a1f1c", g: "#EBCA76" },
+  },
+  dino: {
+    px: [
+      "..........oooo..",
+      ".........oGGGGo.",
+      ".........oGeGGGo",
+      ".........oGGGGGo",
+      "o........oGGGmo.",
+      "oo......oGGGGo..",
+      "oGo...ooGGGGGGo.",
+      ".oGooGGGGGGGo...",
+      "..oGGGGGGGGGo...",
+      "...oGGddddGo....",
+      "....oGGooGGo....",
+      ".....oo..oo.....",
+    ],
+    pal: { o: "#1b2a17", G: "#6FA05A", d: "#9DC77F", e: "#111111", m: "#2b3a24" },
+  },
+  castle: {
+    px: [
+      ".......f........",
+      ".......fss......",
+      ".......fs.......",
+      ".......f........",
+      "bb.bb..bb..bb.bb",
+      "bbbbbbbbbbbbbbbb",
+      ".bccccccccccccb.",
+      ".bcsscccccsscb..",
+      ".bcsscccccsscb..",
+      ".bccccccccccccb.",
+      ".bccccwwwwccccb.",
+      ".bcccwwwwwwcccb.",
+      ".bcccwwwwwwcccb.",
+      "aaaaaaaaaaaaaaaa",
+    ],
+    pal: { a: "#2D3631", b: "#9a9d8a", c: "#646B5E", w: "#1a1f1c", f: "#5b4a33" },
+  },
+};
+
+function drawSprite(ctx, sprite, x, y, scale, side, flip = false, tint = null) {
+  const rows = sprite.px;
+  const w = rows[0].length;
+  for (let r = 0; r < rows.length; r++) {
+    for (let c = 0; c < w; c++) {
+      const ch = rows[r][flip ? w - 1 - c : c];
+      if (ch === ".") continue;
+      let col = ch === "s" ? SIDE[side].color : (tint && tint[ch]) || sprite.pal[ch];
+      if (!col) continue;
+      ctx.fillStyle = col;
+      ctx.fillRect(Math.round(x + c * scale), Math.round(y + r * scale), Math.ceil(scale), Math.ceil(scale));
+    }
+  }
+}
+
+const DINO_TINTS = {
+  fast: { G: "#7fb35f", d: "#b5d98f" },
+  tank: { G: "#7a6aa8", d: "#a89bd0", o: "#1f1a2e" },
+  hurt: { G: "#b0744f", d: "#d9a27a" },
+};
+
+function geom() {
+  const st = S.state;
+  const rows = st ? st.rows : 10, cols = st ? st.cols : 18;
+  const t = Math.floor(Math.min(AREA.w / cols, AREA.h / rows));
+  const ox = AREA.x + Math.floor((AREA.w - t * cols) / 2);
+  const oy = AREA.y + Math.floor((AREA.h - t * rows) / 2);
+  return { t, ox, oy, rows, cols };
+}
+function cellXY(side, r, c) {
+  const g = geom();
+  const dc = SIDE[side].mirrored ? g.cols - 1 - c : c;
+  return [g.ox + dc * g.t, g.oy + r * g.t];
+}
+function pixelToCell(side, px, py) {
+  const g = geom();
+  let c = Math.floor((px - g.ox) / g.t);
+  const r = Math.floor((py - g.oy) / g.t);
+  if (r < 0 || r >= g.rows || c < 0 || c >= g.cols) return null;
+  if (SIDE[side].mirrored) c = g.cols - 1 - c;
+  return { r, c };
+}
+const hash = (r, c) => ((r * 73856093) ^ (c * 19349663)) >>> 0;
+
+function drawBoard(side, now) {
+  const cv = $(`#board-${side}`);
+  const ctx = cv.getContext("2d");
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, BOARD_W, BOARD_H);
+
+  ctx.fillStyle = "#303937"; ctx.fillRect(0, 0, BOARD_W, BOARD_H);
+  ctx.strokeStyle = "#60665B"; ctx.lineWidth = 2; ctx.strokeRect(1, 1, BOARD_W - 2, BOARD_H - 2);
+  ctx.fillStyle = "#111C1B"; ctx.fillRect(8, 5, 660, 370);
+  ctx.fillStyle = "#91917B";
+  for (const [x, y] of [[3, 3], [667, 3], [3, 371], [667, 371]]) ctx.fillRect(x, y, 6, 6);
+
+  const st = S.state;
+  if (!st) return;
+  const b = st.boards[side];
+  const g = geom();
+  const T = g.t;
+
+  const explored = new Set(), onPath = new Set();
+  if (S.show.explored) for (const [r, c] of b.route.visited) explored.add(r * 1000 + c);
+  if (S.show.path) for (const [r, c] of b.route.path) onPath.add(r * 1000 + c);
+
+  for (let r = 0; r < g.rows; r++) {
+    for (let c = 0; c < g.cols; c++) {
+      const [x, y] = cellXY(side, r, c);
+      const ch = b.cells[r][c];
+      const k = r * 1000 + c;
+      const h = hash(r, c);
+      tile(ctx, x, y, T, GRASS[h % 4], "#344B39");
+      if (h % 5 === 0) { ctx.fillStyle = "#39543B"; ctx.fillRect(x + 9, y + 23, 3, 5); ctx.fillRect(x + 12, y + 25, 4, 2); }
+      if (explored.has(k) && ch !== "#" && ch !== "T") {
+        tile(ctx, x, y, T, "#3E6265", "#557879");
+        ctx.fillStyle = "#77999B"; ctx.fillRect(x + 3, y + 3, 3, 3);
+      }
+      if (ch === "~") {
+        ctx.globalAlpha = onPath.has(k) ? 0.75 : 1;
+        tile(ctx, x, y, T, "#66533A", "#7C6546");
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#7C6648"; ctx.fillRect(x + 6, y + 9, 12, 4);
+        ctx.fillStyle = "#4E422E"; ctx.fillRect(x + 20, y + 23, 8, 4);
+      }
+      if (onPath.has(k)) {
+        ctx.globalAlpha = ch === "~" ? 0.55 : 1;
+        tile(ctx, x, y, T, "#294F97", "#4570B5");
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#799EE6"; ctx.fillRect(x + T / 2 - 3, y + T / 2 - 3, 5, 5);
+      }
+      if (ch === "#") drawWall(ctx, x, y, T);
+    }
+  }
+
+  {
+    const [x, y] = cellXY(side, st.start[0], st.start[1]);
+    const pulse = 0.5 + 0.5 * Math.sin(now / 300);
+    ctx.fillStyle = "#1a1425"; ctx.fillRect(x + 4, y + 4, T - 8, T - 8);
+    ctx.strokeStyle = `rgba(190,140,255,${0.5 + 0.4 * pulse})`; ctx.lineWidth = 2; ctx.strokeRect(x + 5, y + 5, T - 10, T - 10);
+    ctx.fillStyle = `rgba(190,140,255,${0.25 + 0.3 * pulse})`; ctx.fillRect(x + 11, y + 11, T - 22, T - 22);
+    label(ctx, "SPAWN", x + T / 2, y - 3, "#c9b3f5", 8, "center");
+  }
+
+  {
+    const [x, y] = cellXY(side, st.goal[0], st.goal[1]);
+    tile(ctx, x, y, T, "#1E2C2A", "#66726A");
+    drawSprite(ctx, SPRITES.castle, x + T / 2 - 24, y + T - 42, 3, side, SIDE[side].mirrored);
+    const frac = Math.max(0, b.lives / S.cfg.lives);
+    ctx.fillStyle = "#18251D"; ctx.fillRect(x - 6, y + T + 1, T + 12, 6);
+    ctx.fillStyle = frac > 0.35 ? SIDE[side].deep : "#E9AA76"; ctx.fillRect(x - 5, y + T + 2, (T + 10) * frac, 4);
+  }
+
+  const hov = S.hover[side];
+  for (const t of b.towers) {
+    const isHover = hov && hov.r === t.r && hov.c === t.c;
+    if (!S.show.ranges && !isHover) continue;
+    ring(ctx, side, t.r, t.c, t.range, isHover ? 0.85 : 0.28);
+  }
+
+  for (const t of b.towers) {
+    const [x, y] = cellXY(side, t.r, t.c);
+    ctx.fillStyle = "#283337"; ctx.fillRect(x + 3, y + 5, 30, 27);
+    ctx.strokeStyle = SIDE[side].deep; ctx.lineWidth = 1; ctx.strokeRect(x + 3.5, y + 5.5, 29, 26);
+    drawSprite(ctx, SPRITES.tower, x + 8, y - 4, 2, side);
+    if (t.cd === 0) { ctx.fillStyle = "#EBCA76"; ctx.fillRect(x + 29, y + 23, 3, 3); }
+  }
+
+  const t01 = Math.min(1, (now - S.animStart) / tickMs());
+  const prevMap = new Map();
+  if (S.prev && S.prev.boards) for (const e of S.prev.boards[side].enemies) prevMap.set(e.id, e);
+  const drawn = [];
+  for (const e of b.enemies) {
+    const cur = enemyPos(e);
+    const p = prevMap.get(e.id);
+    const from = p ? enemyPos(p) : cur;
+    const fr = from[0] + (cur[0] - from[0]) * easeT(t01);
+    const fc = from[1] + (cur[1] - from[1]) * easeT(t01);
+    drawn.push({ e, fr, fc });
+  }
+  drawn.sort((a, b2) => a.fr - b2.fr);
+  for (const { e, fr, fc } of drawn) {
+    const [x, y] = cellXY(side, fr, fc);
+    const dc = e.nc - e.c;
+    let screenDx = SIDE[side].mirrored ? -dc : dc;
+    if (screenDx === 0) screenDx = SIDE[side].mirrored ? 1 : -1;
+    const faceLeft = screenDx < 0;
+    const tint = e.max >= 30 ? DINO_TINTS.tank : e.speed >= 1 ? DINO_TINTS.fast : null;
+    const bob = Math.sin(now / 90 + hash(0, e.id.length + e.max)) > 0 ? 0 : 1;
+    drawSprite(ctx, SPRITES.dino, x + 2, y + 8 + bob, 2, side, faceLeft, e.hp / e.max < 0.35 ? DINO_TINTS.hurt : tint);
+    const frac = Math.max(0, e.hp / e.max);
+    ctx.fillStyle = "#15291F"; ctx.fillRect(x + 3, y + 1, 29, 4);
+    ctx.fillStyle = frac > 0.4 ? "#9DCF7B" : "#E9AA76"; ctx.fillRect(x + 4, y + 2, 27 * frac, 2);
+  }
+
+  drawFx(ctx, side, now);
+  drawHover(ctx, side, b);
+  drawBanner(ctx, side, st, b);
+}
+
+const easeT = (t) => t;
+function enemyPos(e) { return [e.r + (e.nr - e.r) * e.p, e.c + (e.nc - e.c) * e.p]; }
+
+function tile(ctx, x, y, T, fill, border) {
+  ctx.fillStyle = fill; ctx.fillRect(x, y, T, T);
+  ctx.strokeStyle = border; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, T - 1, T - 1);
+}
+function drawWall(ctx, x, y, T) {
+  tile(ctx, x, y, T, "#505652", "#747A6B");
+  ctx.fillStyle = "#828675"; ctx.fillRect(x + 3, y + 3, T - 6, 5);
+  ctx.fillStyle = "#2D3631"; ctx.fillRect(x + 2, y + 18, T - 4, 3);
+  ctx.fillStyle = "#343E37"; ctx.fillRect(x + 16, y + 3, 3, 15); ctx.fillRect(x + 9, y + 21, 3, 12);
+}
+function ring(ctx, side, r, c, range, alpha) {
+  const g = geom();
+  const [x, y] = cellXY(side, r, c);
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = "#EDC76E"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(x + g.t / 2, y + g.t / 2, range * g.t, 0, Math.PI * 2); ctx.stroke();
+  ctx.globalAlpha = alpha * 0.18; ctx.fillStyle = "#EDC76E"; ctx.fill();
+  ctx.restore();
+}
+function label(ctx, text, x, y, color, size, align = "left") {
+  ctx.font = `${size}px Silkscreen, monospace`;
+  ctx.textAlign = align; ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = color; ctx.fillText(text, x, y);
+}
+
+function drawHover(ctx, side, b) {
+  const h = S.hover[side];
+  if (!h) return;
+  const g = geom();
+  const [x, y] = cellXY(side, h.r, h.c);
+  const kind = S.sel[side];
+  if (kind && S.state.phase !== "over") {
+    const ok = h.check ? h.check.ok : null;
+    if (ok === false) {
+      tile(ctx, x, y, g.t, "rgba(102,80,74,0.92)", "#DB8B79");
+      label(ctx, "×", x + g.t / 2, y + g.t / 2 + 8, "#FFC2A5", 23, "center");
+    } else {
+      tile(ctx, x, y, g.t, "rgba(75,89,66,0.85)", "#E8C775");
+      if (kind === "tower") {
+        ctx.globalAlpha = 0.5; drawSprite(ctx, SPRITES.tower, x + 8, y - 4, 2, side); ctx.globalAlpha = 1;
+        ring(ctx, side, h.r, h.c, S.cfg.tower_range, 0.7);
+      } else label(ctx, "+", x + g.t / 2, y + g.t / 2 + 5, "#FFE0A0", 14, "center");
+    }
+    if (h.check) tooltip(ctx, h.check.message, h.check.ok ? "#ECD28C" : "#EFA394", x, y, g);
+  } else {
+    const t = b.towers.find((t2) => t2.r === h.r && t2.c === h.c);
+    ctx.strokeStyle = "rgba(233,232,217,0.6)"; ctx.lineWidth = 1; ctx.strokeRect(x + 1.5, y + 1.5, g.t - 3, g.t - 3);
+    if (t) tooltip(ctx, `${t.id} · ${t.dmg} DMG · ${t.shots} SHOTS`, "#ECD28C", x, y, g);
+    else {
+      const ch = b.cells[h.r][h.c];
+      const name = { ".": "GRASS · COST 1", "~": `MUD · COST ${S.cfg.mud_cost}`, "#": "WALL · BLOCKED", "T": "TOWER" }[ch];
+      const tag = (h.r === S.state.start[0] && h.c === S.state.start[1]) ? "SPAWN" : (h.r === S.state.goal[0] && h.c === S.state.goal[1]) ? "FORTRESS" : name;
+      tooltip(ctx, `(${h.r},${h.c}) ${tag}`, "#C2CABE", x, y, g);
+    }
+  }
+}
+function tooltip(ctx, text, color, cx, cy, g) {
+  ctx.font = "10px 'IBM Plex Mono', monospace";
+  const w = Math.ceil(ctx.measureText(text).width) + 22;
+  let x = Math.min(Math.max(cx + g.t / 2 - w / 2, 10), BOARD_W - w - 10);
+  let y = cy + g.t + 6;
+  if (y + 27 > BOARD_H - 6) y = cy - 33;
+  ctx.fillStyle = "#242B26"; ctx.fillRect(x, y, w, 27);
+  ctx.strokeStyle = "#917E4B"; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, 26);
+  ctx.fillStyle = color; ctx.textAlign = "left"; ctx.textBaseline = "middle"; ctx.fillText(text, x + 11, y + 14);
+}
+
+function drawBanner(ctx, side, st, b) {
+  let text = null, color = "#E5CE8F", sub = null;
+  if (!st.goal_reachable) { text = "GOAL UNREACHABLE"; color = "#EFA394"; sub = "BFS · DIJKSTRA · A* FOUND NO PATH"; }
+  else if (st.phase === "over") {
+    if (st.winner === "draw") { text = "DRAW"; }
+    else if (st.winner === side) { text = "VICTORY"; color = SIDE[side].color; }
+    else { text = "DEFEAT"; color = "#9aa39c"; }
+    sub = `${b.lives} LIVES · ${b.kills} KILLS`;
+  } else if (b.finished && b.lives === 0) { text = "FORTRESS FALLEN"; color = "#EFA394"; }
+  else if (st.phase === "setup") {
+    const cx = BOARD_W / 2;
+    ctx.fillStyle = "rgba(48,47,37,0.92)"; ctx.fillRect(cx - 95, 344, 190, 22);
+    ctx.strokeStyle = "#8E8057"; ctx.strokeRect(cx - 94.5, 344.5, 189, 21);
+    label(ctx, "↓ BUILD PHASE ↓", cx, 359, "#E5CE8F", 11, "center");
+    return;
+  }
+  if (!text) return;
+  ctx.fillStyle = "rgba(17,28,27,0.72)"; ctx.fillRect(8, 5, 660, 370);
+  const w = 360, x = BOARD_W / 2 - w / 2, y = 150;
+  ctx.fillStyle = "#302F25"; ctx.fillRect(x, y, w, sub ? 76 : 56);
+  ctx.strokeStyle = "#8E8057"; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, (sub ? 76 : 56) - 1);
+  label(ctx, text, BOARD_W / 2, y + 38, color, 22, "center");
+  if (sub) { ctx.font = "10px 'IBM Plex Mono', monospace"; ctx.fillStyle = "#A2ACA6"; ctx.textAlign = "center"; ctx.fillText(sub, BOARD_W / 2, y + 62); }
+}
+
+function spawnFx(state, prevState) {
+  const now = performance.now();
+  for (const side of ["a", "b"]) {
+    const b = state.boards[side];
+    for (const s of b.shots) {
+      const er = s.er + (s.nr - s.er) * s.p, ec = s.ec + (s.nc - s.ec) * s.p;
+      S.fx.push({ type: "shot", side, t0: now, dur: tickMs() * 0.6, from: [s.tr, s.tc], to: [er, ec] });
+      S.fx.push({ type: "float", side, t0: now + tickMs() * 0.5, dur: 700, at: [er, ec], text: `−${s.dmg}`, color: "#F7C489" });
+      if (s.killed) S.fx.push({ type: "puff", side, t0: now + tickMs() * 0.55, dur: 450, at: [er, ec] });
+    }
+    if (prevState && b.leaks > prevState.boards[side].leaks) {
+      S.fx.push({ type: "float", side, t0: now, dur: 900, at: [state.goal[0] - 0.6, state.goal[1]], text: `−${b.leaks - prevState.boards[side].leaks} LIFE`, color: "#EFA394" });
+    }
+  }
+}
+function drawFx(ctx, side, now) {
+  const g = geom();
+  const half = g.t / 2;
+  S.fx = S.fx.filter((f) => now < f.t0 + f.dur + 50);
+  for (const f of S.fx) {
+    if (f.side !== side || now < f.t0) continue;
+    const k = Math.min(1, (now - f.t0) / f.dur);
+    if (f.type === "shot") {
+      const [x0, y0] = cellXY(side, f.from[0], f.from[1]);
+      const [x1, y1] = cellXY(side, f.to[0], f.to[1]);
+      const sx = x0 + half, sy = y0 + 2, ex = x1 + half, ey = y1 + half;
+      for (let i = 0; i < 5; i++) {
+        const kk = Math.max(0, k - i * 0.07);
+        ctx.globalAlpha = 0.9 - i * 0.15;
+        ctx.fillStyle = i === 0 ? "#F8D78C" : "#A88E51";
+        const s = i === 0 ? 7 : 4;
+        ctx.fillRect(sx + (ex - sx) * kk - s / 2, sy + (ey - sy) * kk - s / 2, s, i === 0 ? 7 : 3);
+      }
+      ctx.globalAlpha = 1;
+    } else if (f.type === "float") {
+      const [x, y] = cellXY(side, f.at[0], f.at[1]);
+      ctx.globalAlpha = 1 - k;
+      label(ctx, f.text, x + half, y - 2 - 18 * k, f.color, 14, "center");
+      ctx.globalAlpha = 1;
+    } else if (f.type === "puff") {
+      const [x, y] = cellXY(side, f.at[0], f.at[1]);
+      ctx.fillStyle = "#FFE1A0";
+      ctx.globalAlpha = 1 - k;
+      const d = 4 + 14 * k;
+      for (const [dx, dy] of [[-1, -1], [1, -1], [-1, 1], [1, 1], [0, -1.3], [1.3, 0]]) ctx.fillRect(x + half + dx * d - 2, y + half + dy * d - 2, 4, 4);
+      ctx.globalAlpha = 1;
+    }
+  }
+}
+
+function renderHud() {
+  const st = S.state;
+  if (!st) return;
+  $("#st-wave").textContent = `${pad(st.wave, 2)} / ${pad(st.waves, 2)}`;
+  $("#st-tick").innerHTML = `TICK&nbsp; ${pad(st.tick, 4)}`;
+  const ra = st.boards.a.remaining, rb = st.boards.b.remaining;
+  $("#st-remain").textContent = ra === rb ? `${ra} ENEMIES REMAIN` : `${ra} / ${rb} ENEMIES REMAIN`;
+
+  const badge = $("#st-badge");
+  badge.className = "badge";
+  if (st.phase === "setup") badge.textContent = "BUILD PHASE";
+  else if (st.phase === "over") { badge.textContent = "MATCH OVER"; badge.classList.add("over"); }
+  else if (S.running) { badge.textContent = "► RUNNING"; badge.classList.add("running"); }
+  else badge.textContent = "II PAUSED";
+
+  for (const side of ["a", "b"]) {
+    const b = st.boards[side];
+    const head = $(`.side[data-side="${side}"] .side-head`);
+    const lv = $('[data-stat="lives"]', head);
+    if (lv.textContent !== String(b.lives)) { lv.classList.add("flash"); setTimeout(() => lv.classList.remove("flash"), 400); }
+    lv.textContent = b.lives;
+    $('[data-stat="kills"]', head).textContent = b.kills;
+    $('[data-stat="towers"]', head).textContent = `${b.counts.tower} / ${S.cfg.limits.tower}`;
+    $(`select[data-policy="${side}"]`).value = b.policy;
+    renderPalette(side, b);
+  }
+
+  const lock = st.phase !== "setup";
+  for (const id of ["#sel-pathfinder", "#sel-map", "#sel-wave"]) $(id).disabled = lock && st.phase !== "over" ? true : false;
+  $("#inp-seed").disabled = lock && st.phase !== "over";
+
+  const startLabel = st.phase === "setup" ? "> START" : st.phase === "over" ? "> REMATCH" : S.running ? "II PAUSE" : "> RESUME";
+  $("#tp-start").textContent = startLabel;
+  $("#btn-start").textContent = st.phase === "over" ? "> REMATCH" : "> START";
+  $("#btn-pause").classList.toggle("active", !S.running && st.phase === "battle");
+  $("#tp-pause").classList.toggle("active", !S.running && st.phase === "battle");
+  $("#tp-hint").textContent = st.phase === "setup" ? "SPACE TO START" : st.phase === "over" ? "SPACE FOR REMATCH" : S.running ? "SPACE TO PAUSE" : "SPACE TO RESUME";
+  $("#log-tag").textContent = st.phase === "battle" ? "LIVE" : st.phase === "over" ? "FINAL" : "IDLE";
+
+  renderLog(st.log);
+  renderDamage(st.leaderboard);
+  renderLastDuel();
+}
+
+function renderPalette(side, b) {
+  const host = $(`.palette[data-side="${side}"]`);
+  if (!host.dataset.built) {
+    host.dataset.built = "1";
+    host.innerHTML = "";
+    KINDS.forEach((kind, i) => {
+      const card = document.createElement("button");
+      card.className = "card";
+      card.dataset.kind = kind;
+      card.title = `[${i + 1}] ${kind}`;
+      card.innerHTML = `<canvas width="28" height="40"></canvas><span class="nm">${kind.toUpperCase()}</span><span class="cost">${S.cfg.costs[kind]}G</span><span class="left"></span><span class="chk"></span>`;
+      drawCardIcon($("canvas", card), kind, side);
+      card.addEventListener("click", () => selectKind(side, S.sel[side] === kind ? null : kind));
+      host.appendChild(card);
+    });
+    const gold = document.createElement("div");
+    gold.className = "goldbox";
+    gold.innerHTML = `<span class="lbl">GOLD</span><span><span class="amt"></span><span class="max">/ ${S.cfg.gold}</span></span>`;
+    host.appendChild(gold);
+  }
+  for (const card of $$(".card", host)) {
+    const kind = card.dataset.kind;
+    const left = S.cfg.limits[kind] - b.counts[kind];
+    const affordable = b.gold >= S.cfg.costs[kind];
+    card.classList.toggle("sel", S.sel[side] === kind);
+    card.classList.toggle("empty", left <= 0 || !affordable);
+    $(".left", card).textContent = left <= 0 ? "0 LEFT · EMPTY" : !affordable ? `${left} LEFT · NO GOLD` : `${left} LEFT`;
+    $(".chk", card).textContent = S.sel[side] === kind ? "✓" : "";
+  }
+  $(".amt", host).textContent = pad(b.gold, 2);
+}
+
+function drawCardIcon(cv, kind, side) {
+  const ctx = cv.getContext("2d");
+  ctx.imageSmoothingEnabled = false;
+  if (kind === "tower") { drawSprite(ctx, SPRITES.tower, 4, 4, 2, side); return; }
+  if (kind === "mud") {
+    ctx.fillStyle = "#6B573D"; ctx.fillRect(0, 7, 28, 26); ctx.strokeStyle = "#9B8157"; ctx.strokeRect(0.5, 7.5, 27, 25);
+    ctx.fillStyle = "#9C8155"; ctx.fillRect(5, 12, 10, 4); ctx.fillStyle = "#493E2E"; ctx.fillRect(16, 23, 7, 4);
+  } else {
+    ctx.fillStyle = "#646B5E"; ctx.fillRect(0, 7, 28, 26); ctx.strokeStyle = "#929781"; ctx.strokeRect(0.5, 7.5, 27, 25);
+    ctx.fillStyle = "#303A32"; ctx.fillRect(0, 18, 28, 3); ctx.fillRect(12, 8, 3, 10); ctx.fillRect(6, 21, 3, 11);
+  }
+}
+
+function renderLog(log) {
+  const host = $("#log");
+  const rows = log.slice().reverse().map((e) => {
+    const who = e.side ? e.side : "sys";
+    const cls = e.kind.toLowerCase();
+    return `<div class="log-row ${cls}"><span class="t">${pad(e.tick, 4)}</span><span class="who ${who}">${esc(e.who.padEnd(5, " "))} ${e.kind}</span><span class="what">${esc(e.text)}</span><span class="d">${esc(e.detail)}</span></div>`;
+  });
+  host.innerHTML = rows.length ? rows.join("") : `<div class="empty-note">Build towers, mud and walls, then press START.</div>`;
+}
+
+function renderDamage(board) {
+  const host = $("#dmg");
+  if (!board.length) { host.innerHTML = `<div class="empty-note">No towers built yet.</div>`; return; }
+  const max = Math.max(1, board[0].dmg);
+  host.innerHTML = board.map((t, i) => `
+    <div class="dmg-row"><span class="rk">${pad(i + 1, 2)}</span><span class="id ${t.side}">${t.id}</span>
+      <span class="track"><span class="fill" style="width:${(100 * t.dmg) / max}%;background:${SIDE[t.side].bar}"></span></span>
+      <span class="tot">${t.dmg}</span></div>`).join("");
+}
+
+function renderLastDuel() {
+  const n = $("#ld-name"), sc = $("#ld-score");
+  if (!S.lastDuel) { n.textContent = "—"; n.className = "ld-name"; sc.textContent = "– : –"; return; }
+  const d = S.lastDuel;
+  n.textContent = d.winner === "draw" ? "DRAW" : `${SIDE[d.winner].label} VICTORY`;
+  n.className = `ld-name ${d.winner === "draw" ? "" : d.winner}`;
+  sc.textContent = `${d.a} : ${d.b}`;
+}
+
+const esc = (s) => String(s).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+
+let benchTimer = 0;
+function maybeBenchmark() {
+  const st = S.state;
+  const side = S.activeSide;
+  const key = `${side}|${st.pathfinder}|${st.boards[side].cells.join("")}`;
+  if (key === S.benchKey) { highlightBench(); return; }
+  S.benchKey = key;
+  clearTimeout(benchTimer);
+  benchTimer = setTimeout(async () => {
+    try {
+      const { rows } = await api("benchmark", { side });
+      renderBench(rows, side);
+    } catch (e) { }
+  }, 120);
+}
+function renderBench(rows, side) {
+  $("#bench-tag").textContent = `BOARD ${side.toUpperCase()} · SAME SEED`;
+  const found = rows.filter((r) => r.found);
+  const minExp = Math.min(...found.map((r) => r.expanded));
+  const minCost = Math.min(...found.map((r) => r.cost));
+  const minMs = Math.min(...found.map((r) => r.ms));
+  $("#bench tbody").innerHTML = rows.map((r) => {
+    if (!r.found) return `<tr data-algo="${r.algo}"><td>${r.label}</td><td>${r.expanded}</td><td class="bad" colspan="3">NO PATH</td><td>${r.ms.toFixed(2)} ms</td></tr>`;
+    return `<tr data-algo="${r.algo}"><td>${r.label}</td>
+      <td class="${r.expanded === minExp ? "best" : ""}">${r.expanded}</td>
+      <td class="${r.cost === minCost ? "best" : "bad"}">${r.cost}</td>
+      <td>${r.hops}</td><td>${r.heap_ops}</td>
+      <td class="${r.ms === minMs ? "best" : ""}">${r.ms.toFixed(2)} ms</td></tr>`;
+  }).join("");
+  highlightBench();
+}
+function highlightBench() {
+  for (const tr of $$("#bench tbody tr")) tr.classList.toggle("cur", tr.dataset.algo === S.state.pathfinder);
+}
+
+function toast(msg, good = false) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.className = `toast${good ? " good" : ""}`;
+  clearTimeout(S.toastTimer);
+  S.toastTimer = setTimeout(() => el.classList.add("hidden"), 1800);
+}
+
+function selectKind(side, kind) {
+  S.sel[side] = kind;
+  S.activeSide = side;
+  S.checkCache.clear();
+  if (S.hover[side]) refreshCheck(side);
+  renderHud();
+  const hint = $(`[data-hint="${side}"]`);
+  hint.className = "hint";
+  hint.textContent = kind ? `${kind.toUpperCase()} SELECTED · CLICK A GRASS CELL TO PLACE` : "HOVER TO INSPECT · CLICK CARD, THEN CELL";
+}
+
+async function newGame() {
+  S.running = false;
+  const seed = parseInt($("#inp-seed").value.replace(/\D/g, "") || "0", 10);
+  const body = {
+    map: $("#sel-map").value, wave: $("#sel-wave").value, seed,
+    pathfinder: $("#sel-pathfinder").value,
+    policy_a: $('select[data-policy="a"]').value, policy_b: $('select[data-policy="b"]').value,
+  };
+  S.prev = null; S.fx = [];
+  S.state = null;
+  setState(await api("new", body));
+  S.prev = null;
+}
+
+async function doStep() {
+  if (S.inflight || !S.state) return;
+  if (S.state.phase === "over") return;
+  if (S.state.phase === "setup" && !S.state.goal_reachable) { toast("GOAL UNREACHABLE · PICK ANOTHER MAP"); S.running = false; renderHud(); return; }
+  S.inflight = true;
+  try {
+    const before = S.state;
+    const next = await api("step", { n: 1 });
+    if (next.result && !next.result.ok) { toast(next.result.message); S.running = false; }
+    setState(next);
+    S.animStart = performance.now();
+    spawnFx(next, before);
+    if (next.phase === "over") {
+      S.running = false;
+      S.lastDuel = { winner: next.winner, a: next.boards.a.lives, b: next.boards.b.lives };
+      renderHud();
+    }
+  } catch (e) { toast(e.message); S.running = false; }
+  finally { S.inflight = false; }
+}
+
+async function togglePlay() {
+  const st = S.state;
+  if (!st) return;
+  if (st.phase === "over") { await newGame(); return; }
+  if (st.phase === "setup" && !st.goal_reachable) { toast("GOAL UNREACHABLE · PICK ANOTHER MAP"); return; }
+  S.running = !S.running;
+  S.lastStepAt = 0;
+  renderHud();
+}
+function pause() { S.running = false; renderHud(); }
+
+async function placeAt(side, r, c) {
+  const kind = S.sel[side];
+  if (!kind) return;
+  const res = await api("place", { side, kind, r, c });
+  const keepPrev = S.prev;
+  setState(res);
+  S.prev = keepPrev;
+  if (!res.result.ok) { toast(res.result.message); flashHint(side, res.result.message, false); }
+  else flashHint(side, `${kind.toUpperCase()} BUILT · ${res.boards[side].gold}G LEFT`, true);
+  refreshCheck(side);
+}
+async function removeAt(side, r, c) {
+  const res = await api("remove", { side, r, c });
+  const keepPrev = S.prev;
+  setState(res);
+  S.prev = keepPrev;
+  if (!res.result.ok) flashHint(side, res.result.message, false);
+  else flashHint(side, "SOLD · GOLD REFUNDED", true);
+}
+function flashHint(side, text, good) {
+  const hint = $(`[data-hint="${side}"]`);
+  hint.textContent = text;
+  hint.className = `hint ${good ? "good" : "bad"}`;
+}
+
+async function refreshCheck(side) {
+  const h = S.hover[side];
+  const kind = S.sel[side];
+  if (!h || !kind || !S.state) return;
+  const key = `${side}|${kind}|${h.r}|${h.c}|${S.state.tick}`;
+  h.key = key;
+  if (S.checkCache.has(key)) { h.check = S.checkCache.get(key); return; }
+  try {
+    const chk = await api("check", { side, kind, r: h.r, c: h.c });
+    S.checkCache.set(key, chk);
+    if (S.hover[side] && S.hover[side].key === key) S.hover[side].check = chk;
+  } catch (e) { }
+}
+
+function fillSelect(sel, items, value) {
+  sel.innerHTML = items.map((i) => `<option value="${i.id}">${esc(i.label)}</option>`).join("");
+  if (value) sel.value = value;
+}
+
+function wireBoard(side) {
+  const cv = $(`#board-${side}`);
+  const toLocal = (ev) => {
+    const rect = cv.getBoundingClientRect();
+    return [(ev.clientX - rect.left) * (BOARD_W / rect.width), (ev.clientY - rect.top) * (BOARD_H / rect.height)];
+  };
+  cv.addEventListener("mousemove", (ev) => {
+    S.activeSide = side;
+    const cell = pixelToCell(side, ...toLocal(ev));
+    const old = S.hover[side];
+    if (!cell) { S.hover[side] = null; return; }
+    if (old && old.r === cell.r && old.c === cell.c) return;
+    S.hover[side] = { r: cell.r, c: cell.c, check: null };
+    refreshCheck(side);
+  });
+  cv.addEventListener("mouseleave", () => { S.hover[side] = null; });
+  cv.addEventListener("mouseenter", () => { if (S.state) maybeBenchmark(); });
+  cv.addEventListener("click", (ev) => {
+    const cell = pixelToCell(side, ...toLocal(ev));
+    if (!cell) return;
+    if (!S.sel[side]) { flashHint(side, "PICK TOWER, MUD OR WALL FIRST  [1][2][3]", false); return; }
+    placeAt(side, cell.r, cell.c).catch((e) => toast(e.message));
+  });
+  cv.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault();
+    const cell = pixelToCell(side, ...toLocal(ev));
+    if (cell) removeAt(side, cell.r, cell.c).catch((e) => toast(e.message));
+  });
+}
+
+function drawLogo() {
+  const ctx = $("#logo").getContext("2d");
+  ctx.imageSmoothingEnabled = false;
+  const sp = { px: SPRITES.tower.px, pal: { ...SPRITES.tower.pal } };
+  drawSprite(ctx, sp, 3, 3, 2.1, "a", false, { s: "#EDC76E" });
+}
+
+function loop(now) {
+  if (S.running && S.state && S.state.phase !== "over" && !S.inflight && now - S.lastStepAt >= tickMs()) {
+    S.lastStepAt = now;
+    doStep();
+  }
+  drawBoard("a", now);
+  drawBoard("b", now);
+  requestAnimationFrame(loop);
+}
+
+async function init() {
+  S.cfg = await api("config");
+  fillSelect($("#sel-pathfinder"), S.cfg.pathfinders, "astar");
+  fillSelect($("#sel-map"), S.cfg.maps, "seeded");
+  fillSelect($("#sel-wave"), S.cfg.waves, "balanced");
+  fillSelect($('select[data-policy="a"]'), S.cfg.policies, "first_in_range");
+  fillSelect($('select[data-policy="b"]'), S.cfg.policies, "weakest_hp");
+  $("#mud-label").textContent = `MUD ×${S.cfg.mud_cost}`;
+
+  for (const id of ["#sel-pathfinder", "#sel-map", "#sel-wave"]) $(id).addEventListener("change", () => newGame());
+  $("#inp-seed").addEventListener("change", () => {
+    const v = $("#inp-seed").value.replace(/\D/g, "").slice(0, 7);
+    $("#inp-seed").value = pad(v || "0", 6);
+    newGame();
+  });
+  for (const side of ["a", "b"]) {
+    $(`select[data-policy="${side}"]`).addEventListener("change", async (ev) => {
+      setState(await api("policy", { side, policy: ev.target.value }));
+    });
+    wireBoard(side);
+  }
+  $("#btn-start").addEventListener("click", async () => {
+    if (S.state.phase === "over") { await newGame(); return; }
+    if (!S.running) togglePlay();
+  });
+  $("#btn-pause").addEventListener("click", pause);
+  $("#tp-pause").addEventListener("click", pause);
+  $("#btn-step").addEventListener("click", () => { pause(); doStep(); });
+  $("#tp-step").addEventListener("click", () => { pause(); doStep(); });
+  $("#btn-reset").addEventListener("click", newGame);
+  $("#tp-reset").addEventListener("click", newGame);
+  $("#tp-start").addEventListener("click", togglePlay);
+  $("#st-speed").addEventListener("click", () => {
+    S.speedIdx = (S.speedIdx + 1) % SPEEDS.length;
+    $("#st-speed").textContent = `${SPEEDS[S.speedIdx].toFixed(1)}× SPEED`;
+  });
+  for (const btn of $$(".lg[data-toggle]")) {
+    btn.addEventListener("click", () => {
+      const k = btn.dataset.toggle;
+      S.show[k] = !S.show[k];
+      btn.classList.toggle("on", S.show[k]);
+    });
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.target.matches("input, select")) return;
+    if (ev.code === "Space") { ev.preventDefault(); togglePlay(); }
+    else if (ev.key === "ArrowRight") { ev.preventDefault(); pause(); doStep(); }
+    else if (ev.key === "Escape") selectKind(S.activeSide, null);
+    else if (["1", "2", "3"].includes(ev.key)) selectKind(S.activeSide, KINDS[Number(ev.key) - 1]);
+  });
+
+  drawLogo();
+  setState(await api("state"));
+  S.prev = null;
+  $("#sel-pathfinder").value = S.state.pathfinder;
+  $("#sel-map").value = S.state.map;
+  $("#sel-wave").value = S.state.wave_preset;
+  $("#inp-seed").value = pad(S.state.seed, 6);
+  selectKind("a", "tower");
+  requestAnimationFrame(loop);
+}
+
+init().catch((e) => {
+  document.body.insertAdjacentHTML("afterbegin", `<div class="toast">Cannot reach the server: ${esc(e.message)} — run <b>python3 server.py</b></div>`);
+});
