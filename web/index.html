@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tower Duel — Algorithm Defense Simulator</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Press+Start+2P&family=Silkscreen:wght@400;700&display=swap" rel="stylesheet">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect x=%224%22 y=%223%22 width=%228%22 height=%2212%22 fill=%22%23EDC76E%22/%3E%3Crect x=%223%22 y=%221%22 width=%2210%22 height=%223%22 fill=%22%23EDC76E%22/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+  
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand">
+      <canvas id="logo" width="27" height="51"></canvas>
+      <div>
+        <div class="title">TOWER DUEL</div>
+        <div class="subtitle">ALGORITHM DEFENSE SIMULATOR</div>
+      </div>
+    </div>
+    <div class="controls">
+      <label class="field"><span>MAP</span>
+        <select id="sel-map"></select></label>
+      <label class="field"><span>WAVE PRESET</span>
+        <select id="sel-wave"></select></label>
+      <label class="field seed"><span>SEED</span>
+        <input id="inp-seed" type="text" inputmode="numeric" maxlength="7" value="042069"></label>
+      <button id="btn-start" class="btn primary">&gt; START</button>
+      <button id="btn-pause" class="btn">II PAUSE</button>
+      <button id="btn-step" class="btn">&gt; STEP</button>
+      <button id="btn-reset" class="btn">&#8634; RESET</button>
+    </div>
+  </header>
+
+  <div class="status">
+    <div class="status-left"><i class="pip"></i><span class="mode">MIRRORED MAP</span></div>
+    <div><span class="dim small">WAVE</span> <span id="st-wave" class="gold big">00 / 08</span></div>
+    <div id="st-tick" class="light">TICK&nbsp; 0000</div>
+    <div id="st-remain" class="dim">0 ENEMIES REMAIN</div>
+    <div class="status-right">
+      <div id="st-badge" class="badge">SETUP</div>
+      <button id="st-speed" class="speed">1.0× SPEED</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <main class="arena">
+    <section class="side" data-side="a">
+      <div class="side-head a">
+        <i class="bar"></i>
+        <div class="side-name">AZURE KEEP</div>
+        <div class="stats">
+          <span class="k">LIVES</span><span class="v" data-stat="lives">20</span>
+          <span class="k">KILLS</span><span class="v" data-stat="kills">0</span>
+          <span class="k">TOWERS</span><span class="v" data-stat="towers">0 / 6</span>
+          <span class="k">ROUTE</span><span class="v" data-stat="route">—</span>
+        </div>
+        <label class="targeting pf"><span>PATHFINDING</span><select data-pathfinder="a"></select></label>
+        <label class="targeting"><span>TARGETING</span><select data-policy="a"></select></label>
+      </div>
+      <canvas class="board" id="board-a" width="676" height="380"></canvas>
+      <div class="palette" data-side="a"></div>
+      <div class="hint" data-hint="a">CLICK A CARD, THEN A GRASS CELL · RIGHT-CLICK TO SELL (SETUP)</div>
+    </section>
+
+    <section class="side" data-side="b">
+      <div class="side-head b">
+        <i class="bar"></i>
+        <div class="side-name">BURGUNDY KEEP</div>
+        <div class="stats">
+          <span class="k">LIVES</span><span class="v" data-stat="lives">20</span>
+          <span class="k">KILLS</span><span class="v" data-stat="kills">0</span>
+          <span class="k">TOWERS</span><span class="v" data-stat="towers">0 / 6</span>
+          <span class="k">ROUTE</span><span class="v" data-stat="route">—</span>
+        </div>
+        <label class="targeting pf"><span>PATHFINDING</span><select data-pathfinder="b"></select></label>
+        <label class="targeting"><span>TARGETING</span><select data-policy="b"></select></label>
+      </div>
+      <canvas class="board" id="board-b" width="676" height="380"></canvas>
+      <div class="palette" data-side="b"></div>
+      <div class="hint" data-hint="b">HOVER TO INSPECT · CLICK CARD, THEN CELL</div>
+    </section>
+  </main>
+
+  <div class="strip">
+    <div class="legend">
+      <button class="lg on" data-toggle="explored"><i class="sw explored"></i>EXPLORED</button>
+      <button class="lg on" data-toggle="path"><i class="sw path"></i>PATH</button>
+      <button class="lg on" data-toggle="ranges"><i class="sw ring"></i>RANGE</button>
+      <span class="lg static"><i class="sw mud"></i><span id="mud-label">MUD ×5</span></span>
+    </div>
+    <div class="transport">
+      <button id="tp-start" class="btn primary wide">&gt; START</button>
+      <button id="tp-step" class="btn sq" title="Step one tick">&gt;</button>
+      <button id="tp-pause" class="btn sq" title="Pause">II</button>
+      <button id="tp-reset" class="btn sq" title="Reset">&#8634;</button>
+      <span id="tp-hint" class="dim small">SPACE TO START</span>
+    </div>
+    <div class="lastduel">
+      <div><div class="dim tiny">LAST DUEL</div><div id="ld-name" class="ld-name">—</div></div>
+      <div id="ld-score" class="ld-score">– : –</div>
+    </div>
+  </div>
+
+  <div class="panels">
+    <div class="panel log">
+      <div class="panel-head"><span>BATTLE LOG</span><span class="tag" id="log-tag">IDLE</span></div>
+      <div id="log" class="log-body"></div>
+    </div>
+    <div class="panel dmg">
+      <div class="panel-head"><span>TOWER DAMAGE</span><span class="tag">MERGE SORT · TOTAL</span></div>
+      <div id="dmg" class="dmg-body"></div>
+    </div>
+    <div class="panel bench">
+      <div class="panel-head"><span>PATHFINDING BENCHMARK</span><span class="tag" id="bench-tag">BOARD A · SAME SEED</span></div>
+      <table id="bench">
+        <thead><tr><th>ALGO</th><th>EXPANDED</th><th>COST</th><th>HOPS</th><th>HEAP OPS</th><th>TIME</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <footer class="keys">
+    <span>[1] TOWER &nbsp; [2] MUD &nbsp; [3] WALL &nbsp;&nbsp;&nbsp; [ESC] CANCEL PLACEMENT &nbsp;&nbsp;&nbsp; [SPACE] START / PAUSE &nbsp; [→] STEP</span>
+    <span class="tiny">DETERMINISTIC SEED · IDENTICAL TERRAIN · INDEPENDENT TARGETING</span>
+  </footer>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
