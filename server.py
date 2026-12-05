@@ -15,7 +15,7 @@ class GameSession:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.game = gc.DuelGame()
+        self.game = gc.DuelGame(pathfinder_a="astar", pathfinder_b="bfs")
 
     def handle(self, route: str, body: dict) -> tuple[int, dict]:
         with self.lock:
@@ -30,6 +30,8 @@ class GameSession:
                         wave_id=body.get("wave", "balanced"),
                         seed=int(body.get("seed", 42069)),
                         pathfinder=body.get("pathfinder", "astar"),
+                        pathfinder_a=body.get("pathfinder_a"),
+                        pathfinder_b=body.get("pathfinder_b"),
                         policy_a=body.get("policy_a", "first_in_range"),
                         policy_b=body.get("policy_b", "weakest_hp"),
                     )
@@ -57,6 +59,13 @@ class GameSession:
                 except ValueError as exc:
                     return 400, {"error": str(exc)}
                 return 200, self.game.to_json()
+            if route == "pathfinder":
+                side = _side(body)
+                try:
+                    reason = self.game.set_pathfinder(side, body.get("pathfinder", ""))
+                except ValueError as exc:
+                    return 400, {"error": str(exc)}
+                return 200, _with_result(self.game, reason)
             if route == "start":
                 reason = self.game.start()
                 return 200, _with_result(self.game, reason)

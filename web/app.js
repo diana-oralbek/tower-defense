@@ -10,6 +10,8 @@ const SIDE = {
 };
 const GRASS = ["#273D31", "#293E30", "#2B4133", "#293F32"];
 const KINDS = ["tower", "mud", "wall"];
+const ROUTE_MS = { cell: 10, path: 34, hold: 400 };
+const PF_LABEL = { bfs: "BFS", dijkstra: "DIJKSTRA", astar: "A*", greedy: "GREEDY", dfs: "DFS", bellman_ford: "BELLMAN-FORD" };
 
 const S = {
   cfg: null,
@@ -28,6 +30,9 @@ const S = {
   show: { explored: true, path: true, ranges: true },
   lastDuel: null,
   benchKey: "",
+  benchSide: "a",
+  routeAnim: { a: null, b: null },
+  wasPlanning: false,
   toastTimer: 0,
 };
 
@@ -157,6 +162,25 @@ function pixelToCell(side, px, py) {
 }
 const hash = (r, c) => ((r * 73856093) ^ (c * 19349663)) >>> 0;
 
+function startRouteAnim(side, fast = false) {
+  const r = S.state.boards[side].route;
+  const k = (fast ? 0.35 : 1) / SPEEDS[S.speedIdx];
+  S.routeAnim[side] = {
+    t0: performance.now(), visited: r.visited, path: r.path, cost: r.cost, expanded: r.expanded,
+    found: r.found, algo: PF_LABEL[S.state.boards[side].pathfinder], cell: ROUTE_MS.cell * k, pathMs: ROUTE_MS.path * k, hold: ROUTE_MS.hold * k,
+  };
+}
+function animProgress(a, now) {
+  const el = now - a.t0;
+  const vN = Math.min(a.visited.length, Math.floor(el / a.cell));
+  const tPath = el - a.visited.length * a.cell;
+  const pN = tPath < 0 ? 0 : Math.min(a.path.length, Math.floor(tPath / a.pathMs) + 1);
+  return { vN, pN, searching: tPath < 0, done: tPath >= a.path.length * a.pathMs + a.hold };
+}
+function routeAnimating(now = performance.now()) {
+  return ["a", "b"].some((s) => S.routeAnim[s] && !animProgress(S.routeAnim[s], now).done);
+}
+
 function drawBoard(side, now) {
   const cv = $(`#board-${side}`);
   const ctx = cv.getContext("2d");
@@ -175,9 +199,24 @@ function drawBoard(side, now) {
   const g = geom();
   const T = g.t;
 
+  let visitedList = b.route.visited, pathList = b.route.path;
+  const frontier = new Set();
+  const anim = S.routeAnim[side];
+  let ap = null;
+  if (st.phase === "setup") { visitedList = []; pathList = []; }
+  else if (anim) {
+    ap = animProgress(anim, now);
+    if (ap.done) S.routeAnim[side] = null;
+    else {
+      visitedList = anim.visited.slice(0, ap.vN);
+      pathList = anim.path.slice(0, ap.pN);
+      if (ap.searching) for (const [r, c] of anim.visited.slice(Math.max(0, ap.vN - 7), ap.vN)) frontier.add(r * 1000 + c);
+    }
+  }
+  const animating = ap && !ap.done;
   const explored = new Set(), onPath = new Set();
-  if (S.show.explored) for (const [r, c] of b.route.visited) explored.add(r * 1000 + c);
-  if (S.show.path) for (const [r, c] of b.route.path) onPath.add(r * 1000 + c);
+  if (S.show.explored || animating) for (const [r, c] of visitedList) explored.add(r * 1000 + c);
+  if (S.show.path || animating) for (const [r, c] of pathList) onPath.add(r * 1000 + c);
 
   for (let r = 0; r < g.rows; r++) {
     for (let c = 0; c < g.cols; c++) {
@@ -188,7 +227,8 @@ function drawBoard(side, now) {
       tile(ctx, x, y, T, GRASS[h % 4], "#344B39");
       if (h % 5 === 0) { ctx.fillStyle = "#39543B"; ctx.fillRect(x + 9, y + 23, 3, 5); ctx.fillRect(x + 12, y + 25, 4, 2); }
       if (explored.has(k) && ch !== "#" && ch !== "T") {
-        tile(ctx, x, y, T, "#3E6265", "#557879");
+        if (frontier.has(k)) tile(ctx, x, y, T, "#5E9C98", "#9BD6CF");
+        else tile(ctx, x, y, T, "#3E6265", "#557879");
         ctx.fillStyle = "#77999B"; ctx.fillRect(x + 3, y + 3, 3, 3);
       }
       if (ch === "~") {
@@ -226,6 +266,21 @@ function drawBoard(side, now) {
     ctx.fillStyle = frac > 0.35 ? SIDE[side].deep : "#E9AA76"; ctx.fillRect(x - 5, y + T + 2, (T + 10) * frac, 4);
   }
 
+  if (S.show.path && !animating && st.phase === "battle") {
+    ctx.save();
+    ctx.strokeStyle = SIDE[side].color; ctx.globalAlpha = 0.45; ctx.lineWidth = 2; ctx.setLineDash([3, 4]);
+    for (const e of b.enemies) {
+      if (!e.path || e.path.length < 2) continue;
+      ctx.beginPath();
+      e.path.forEach(([r, c], i) => {
+        const [x, y] = cellXY(side, r, c);
+        if (i === 0) ctx.moveTo(x + T / 2, y + T / 2); else ctx.lineTo(x + T / 2, y + T / 2);
+      });
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   const hov = S.hover[side];
   for (const t of b.towers) {
     const isHover = hov && hov.r === t.r && hov.c === t.c;
@@ -246,11 +301,7 @@ function drawBoard(side, now) {
   if (S.prev && S.prev.boards) for (const e of S.prev.boards[side].enemies) prevMap.set(e.id, e);
   const drawn = [];
   for (const e of b.enemies) {
-    const cur = enemyPos(e);
-    const p = prevMap.get(e.id);
-    const from = p ? enemyPos(p) : cur;
-    const fr = from[0] + (cur[0] - from[0]) * easeT(t01);
-    const fc = from[1] + (cur[1] - from[1]) * easeT(t01);
+    const [fr, fc] = interpEnemy(prevMap.get(e.id), e, t01);
     drawn.push({ e, fr, fc });
   }
   drawn.sort((a, b2) => a.fr - b2.fr);
@@ -263,6 +314,11 @@ function drawBoard(side, now) {
     const tint = e.max >= 30 ? DINO_TINTS.tank : e.speed >= 1 ? DINO_TINTS.fast : null;
     const bob = Math.sin(now / 90 + hash(0, e.id.length + e.max)) > 0 ? 0 : 1;
     drawSprite(ctx, SPRITES.dino, x + 2, y + 8 + bob, 2, side, faceLeft, e.hp / e.max < 0.35 ? DINO_TINTS.hurt : tint);
+    if (e.mud) {
+      const wob = Math.floor(now / 160) % 2;
+      ctx.fillStyle = "#9C8155"; ctx.fillRect(x + 6 + wob * 3, y + 31, 4, 3); ctx.fillRect(x + 22 - wob * 3, y + 32, 4, 2);
+      ctx.fillStyle = "#4E422E"; ctx.fillRect(x + 13, y + 33, 8, 2);
+    }
     const frac = Math.max(0, e.hp / e.max);
     ctx.fillStyle = "#15291F"; ctx.fillRect(x + 3, y + 1, 29, 4);
     ctx.fillStyle = frac > 0.4 ? "#9DCF7B" : "#E9AA76"; ctx.fillRect(x + 4, y + 2, 27 * frac, 2);
@@ -270,10 +326,46 @@ function drawBoard(side, now) {
 
   drawFx(ctx, side, now);
   drawHover(ctx, side, b);
+  drawSearchTag(ctx, side, st, b, anim, ap);
   drawBanner(ctx, side, st, b);
 }
 
-const easeT = (t) => t;
+function interpEnemy(p, e, t) {
+  const cur = enemyPos(e);
+  if (!p) return cur;
+  const path = p.path || [];
+  let k = -1;
+  for (let i = 0; i < path.length; i++) if (path[i][0] === e.r && path[i][1] === e.c) { k = i; break; }
+  if (k < 0 || path.length < 2) {
+    const from = enemyPos(p);
+    return [from[0] + (cur[0] - from[0]) * t, from[1] + (cur[1] - from[1]) * t];
+  }
+  const onSame = k + 1 < path.length && path[k + 1][0] === e.nr && path[k + 1][1] === e.nc;
+  const d0 = p.p, d1 = k + (onSame ? e.p : 0);
+  const d = d0 + (d1 - d0) * t;
+  const i = Math.min(Math.floor(d), path.length - 1), f = d - i;
+  const a = path[i], bb = path[Math.min(i + 1, path.length - 1)];
+  return [a[0] + (bb[0] - a[0]) * f, a[1] + (bb[1] - a[1]) * f];
+}
+
+function drawSearchTag(ctx, side, st, b, anim, ap) {
+  if (st.phase === "setup" || !st.goal_reachable) return;
+  let text, color = "#9BD6CF";
+  if (anim && ap && !ap.done) {
+    text = ap.searching ? `${anim.algo} · SEARCHING · ${ap.vN} CELLS` : `${anim.algo} · ${anim.expanded} CELLS · BUILDING PATH ${ap.pN}/${anim.path.length}`;
+  } else {
+    text = `${PF_LABEL[b.pathfinder]} · ${b.route.expanded} CELLS · COST ${b.route.cost}`;
+    color = "#A9B4AA";
+    if (b.first_arrival) text += ` · 1ST ARRIVAL T${b.first_arrival}`;
+  }
+  ctx.font = "10px 'IBM Plex Mono', monospace";
+  const w = Math.ceil(ctx.measureText(text).width) + 16;
+  const x = SIDE[side].mirrored ? BOARD_W - 14 - w : 14;
+  ctx.fillStyle = "rgba(17,28,27,0.82)"; ctx.fillRect(x, 12, w, 20);
+  ctx.strokeStyle = "#557879"; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, 12.5, w - 1, 19);
+  ctx.fillStyle = color; ctx.textAlign = "left"; ctx.textBaseline = "middle"; ctx.fillText(text, x + 8, 22.5);
+}
+
 function enemyPos(e) { return [e.r + (e.nr - e.r) * e.p, e.c + (e.nc - e.c) * e.p]; }
 
 function tile(ctx, x, y, T, fill, border) {
@@ -351,7 +443,7 @@ function drawBanner(ctx, side, st, b) {
     if (st.winner === "draw") { text = "DRAW"; }
     else if (st.winner === side) { text = "VICTORY"; color = SIDE[side].color; }
     else { text = "DEFEAT"; color = "#9aa39c"; }
-    sub = `${b.lives} LIVES · ${b.kills} KILLS`;
+    sub = `${PF_LABEL[b.pathfinder]} · ${b.lives} LIVES · ${b.kills} KILLS · 1ST ARRIVAL ${b.first_arrival ? "T" + b.first_arrival : "—"}`;
   } else if (b.finished && b.lives === 0) { text = "FORTRESS FALLEN"; color = "#EFA394"; }
   else if (st.phase === "setup") {
     const cx = BOARD_W / 2;
@@ -430,6 +522,7 @@ function renderHud() {
   const badge = $("#st-badge");
   badge.className = "badge";
   if (st.phase === "setup") badge.textContent = "BUILD PHASE";
+  else if (routeAnimating()) { badge.textContent = "◎ PLANNING ROUTE"; badge.classList.add("plan"); }
   else if (st.phase === "over") { badge.textContent = "MATCH OVER"; badge.classList.add("over"); }
   else if (S.running) { badge.textContent = "► RUNNING"; badge.classList.add("running"); }
   else badge.textContent = "II PAUSED";
@@ -443,11 +536,14 @@ function renderHud() {
     $('[data-stat="kills"]', head).textContent = b.kills;
     $('[data-stat="towers"]', head).textContent = `${b.counts.tower} / ${S.cfg.limits.tower}`;
     $(`select[data-policy="${side}"]`).value = b.policy;
+    $(`select[data-pathfinder="${side}"]`).value = b.pathfinder;
+    $(`select[data-pathfinder="${side}"]`).disabled = st.phase === "battle";
+    $('[data-stat="route"]', head).textContent = st.phase === "setup" ? "?" : (b.route.found ? b.route.cost : "—");
     renderPalette(side, b);
   }
 
   const lock = st.phase !== "setup";
-  for (const id of ["#sel-pathfinder", "#sel-map", "#sel-wave"]) $(id).disabled = lock && st.phase !== "over" ? true : false;
+  for (const id of ["#sel-map", "#sel-wave"]) $(id).disabled = lock && st.phase !== "over";
   $("#inp-seed").disabled = lock && st.phase !== "over";
 
   const startLabel = st.phase === "setup" ? "> START" : st.phase === "over" ? "> REMATCH" : S.running ? "II PAUSE" : "> RESUME";
@@ -543,7 +639,7 @@ let benchTimer = 0;
 function maybeBenchmark() {
   const st = S.state;
   const side = S.activeSide;
-  const key = `${side}|${st.pathfinder}|${st.boards[side].cells.join("")}`;
+  const key = `${side}|${st.boards[side].pathfinder}|${st.boards[side].cells.join("")}`;
   if (key === S.benchKey) { highlightBench(); return; }
   S.benchKey = key;
   clearTimeout(benchTimer);
@@ -555,6 +651,7 @@ function maybeBenchmark() {
   }, 120);
 }
 function renderBench(rows, side) {
+  S.benchSide = side;
   $("#bench-tag").textContent = `BOARD ${side.toUpperCase()} · SAME SEED`;
   const found = rows.filter((r) => r.found);
   const minExp = Math.min(...found.map((r) => r.expanded));
@@ -571,7 +668,7 @@ function renderBench(rows, side) {
   highlightBench();
 }
 function highlightBench() {
-  for (const tr of $$("#bench tbody tr")) tr.classList.toggle("cur", tr.dataset.algo === S.state.pathfinder);
+  for (const tr of $$("#bench tbody tr")) tr.classList.toggle("cur", tr.dataset.algo === S.state.boards[S.benchSide].pathfinder);
 }
 
 function toast(msg, good = false) {
@@ -598,18 +695,33 @@ async function newGame() {
   const seed = parseInt($("#inp-seed").value.replace(/\D/g, "") || "0", 10);
   const body = {
     map: $("#sel-map").value, wave: $("#sel-wave").value, seed,
-    pathfinder: $("#sel-pathfinder").value,
+    pathfinder_a: $('select[data-pathfinder="a"]').value, pathfinder_b: $('select[data-pathfinder="b"]').value,
     policy_a: $('select[data-policy="a"]').value, policy_b: $('select[data-policy="b"]').value,
   };
-  S.prev = null; S.fx = [];
+  S.prev = null; S.fx = []; S.routeAnim = { a: null, b: null };
   S.state = null;
   setState(await api("new", body));
   S.prev = null;
 }
 
+async function beginBattle(autoRun) {
+  if (!S.state.goal_reachable) { toast("GOAL UNREACHABLE · PICK ANOTHER MAP"); return; }
+  const res = await api("start", {});
+  if (!res.result.ok) { toast(res.result.message); return; }
+  setState(res);
+  S.prev = null;
+  startRouteAnim("a");
+  startRouteAnim("b");
+  S.running = autoRun;
+  S.lastStepAt = 0;
+  renderHud();
+}
+
 async function doStep() {
   if (S.inflight || !S.state) return;
   if (S.state.phase === "over") return;
+  if (S.state.phase === "setup") { await beginBattle(false); return; }
+  if (routeAnimating()) return;
   if (S.state.phase === "setup" && !S.state.goal_reachable) { toast("GOAL UNREACHABLE · PICK ANOTHER MAP"); S.running = false; renderHud(); return; }
   S.inflight = true;
   try {
@@ -632,7 +744,7 @@ async function togglePlay() {
   const st = S.state;
   if (!st) return;
   if (st.phase === "over") { await newGame(); return; }
-  if (st.phase === "setup" && !st.goal_reachable) { toast("GOAL UNREACHABLE · PICK ANOTHER MAP"); return; }
+  if (st.phase === "setup") { await beginBattle(true); return; }
   S.running = !S.running;
   S.lastStepAt = 0;
   renderHud();
@@ -647,7 +759,10 @@ async function placeAt(side, r, c) {
   setState(res);
   S.prev = keepPrev;
   if (!res.result.ok) { toast(res.result.message); flashHint(side, res.result.message, false); }
-  else flashHint(side, `${kind.toUpperCase()} BUILT · ${res.boards[side].gold}G LEFT`, true);
+  else {
+    flashHint(side, `${kind.toUpperCase()} BUILT · ${res.boards[side].gold}G LEFT`, true);
+    if (res.phase === "battle") startRouteAnim(side, true);
+  }
   refreshCheck(side);
 }
 async function removeAt(side, r, c) {
@@ -721,7 +836,9 @@ function drawLogo() {
 }
 
 function loop(now) {
-  if (S.running && S.state && S.state.phase !== "over" && !S.inflight && now - S.lastStepAt >= tickMs()) {
+  const planning = routeAnimating(now);
+  if (planning !== S.wasPlanning) { S.wasPlanning = planning; renderHud(); }
+  if (S.running && !planning && S.state && S.state.phase !== "over" && !S.inflight && now - S.lastStepAt >= tickMs()) {
     S.lastStepAt = now;
     doStep();
   }
@@ -732,14 +849,15 @@ function loop(now) {
 
 async function init() {
   S.cfg = await api("config");
-  fillSelect($("#sel-pathfinder"), S.cfg.pathfinders, "astar");
+  fillSelect($('select[data-pathfinder="a"]'), S.cfg.pathfinders, "astar");
+  fillSelect($('select[data-pathfinder="b"]'), S.cfg.pathfinders, "bfs");
   fillSelect($("#sel-map"), S.cfg.maps, "seeded");
   fillSelect($("#sel-wave"), S.cfg.waves, "balanced");
   fillSelect($('select[data-policy="a"]'), S.cfg.policies, "first_in_range");
   fillSelect($('select[data-policy="b"]'), S.cfg.policies, "weakest_hp");
   $("#mud-label").textContent = `MUD ×${S.cfg.mud_cost}`;
 
-  for (const id of ["#sel-pathfinder", "#sel-map", "#sel-wave"]) $(id).addEventListener("change", () => newGame());
+  for (const id of ["#sel-map", "#sel-wave"]) $(id).addEventListener("change", () => newGame());
   $("#inp-seed").addEventListener("change", () => {
     const v = $("#inp-seed").value.replace(/\D/g, "").slice(0, 7);
     $("#inp-seed").value = pad(v || "0", 6);
@@ -748,6 +866,12 @@ async function init() {
   for (const side of ["a", "b"]) {
     $(`select[data-policy="${side}"]`).addEventListener("change", async (ev) => {
       setState(await api("policy", { side, policy: ev.target.value }));
+    });
+    $(`select[data-pathfinder="${side}"]`).addEventListener("change", async (ev) => {
+      if (S.state.phase === "over") { await newGame(); return; }
+      const res = await api("pathfinder", { side, pathfinder: ev.target.value });
+      setState(res);
+      if (!res.result.ok) toast(res.result.message);
     });
     wireBoard(side);
   }
@@ -785,7 +909,6 @@ async function init() {
   drawLogo();
   setState(await api("state"));
   S.prev = null;
-  $("#sel-pathfinder").value = S.state.pathfinder;
   $("#sel-map").value = S.state.map;
   $("#sel-wave").value = S.state.wave_preset;
   $("#inp-seed").value = pad(S.state.seed, 6);

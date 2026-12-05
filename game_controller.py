@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from combat import Enemy, Tower, rank_towers_by_damage
 from grid_graph import EMPTY, MUD, TOWER, WALL, GridGraph
+from extra_pathfinders import bellman_ford, dfs, greedy_best_first
 from pathfinders import astar, bfs, dijkstra
 from policies import get_policy
 
@@ -20,8 +21,10 @@ TOWER_COOLDOWN = 2
 MAX_SHOTS_PER_TICK = 6
 LOG_LIMIT = 80
 
-PATHFINDERS = {"bfs": bfs, "dijkstra": dijkstra, "astar": astar}
-PATHFINDER_LABELS = {"bfs": "BFS", "dijkstra": "Dijkstra", "astar": "A*"}
+PATHFINDERS = {"bfs": bfs, "dijkstra": dijkstra, "astar": astar,
+               "greedy": greedy_best_first, "dfs": dfs, "bellman_ford": bellman_ford}
+PATHFINDER_LABELS = {"bfs": "BFS", "dijkstra": "Dijkstra", "astar": "A*",
+                     "greedy": "Greedy", "dfs": "DFS", "bellman_ford": "Bellman-Ford"}
 
 POLICIES = [
     ("first_in_range", "First to fortress"),
@@ -45,7 +48,7 @@ REASONS = {
     "traps_enemy": "WOULD TRAP AN ENEMY",
     "unknown_kind": "UNKNOWN BUILD TYPE",
     "game_over": "MATCH IS OVER",
-    "not_setup": "CAN ONLY REMOVE BEFORE THE WAVE",
+    "not_setup": "ONLY BEFORE THE WAVE",
     "nothing_to_remove": "NOTHING YOU BUILT HERE",
 }
 
@@ -212,6 +215,9 @@ class Board:
         self.kills = 0
         self.leaks = 0
         self.spawned = 0
+        self.spawn_tick: dict[str, int] = {}
+        self.first_arrival = None
+        self.trip_total = 0
         self.finished = False
         self.last_shots: list[dict] = []
         self._route_cache = None
@@ -324,6 +330,7 @@ class Board:
                           speed_cells_per_tick=speed, path=self.compute_path(self.grid.start))
                 )
                 self.spawned += 1
+                self.spawn_tick[enemy_id] = tick
 
         for e in self.live_enemies():
             if not e.path or len(e.path) <= 1:
@@ -332,17 +339,25 @@ class Board:
             if not e.path or len(e.path) <= 1:
                 continue
             e.progress += e.speed_cells_per_tick
-            while e.progress >= 1.0 and e.path_index + 1 < len(e.path):
-                e.progress -= 1.0
+            while e.path_index + 1 < len(e.path):
+                nxt = e.path[e.path_index + 1]
+                need = self.grid.get_cost(nxt[0], nxt[1])
+                if e.progress < need:
+                    break
+                e.progress -= need
                 e.path_index += 1
-                e.pos = e.path[e.path_index]
+                e.pos = nxt
                 if e.pos == self.grid.goal:
                     e.reached_goal = True
                     e.alive = False
                     e.progress = 0.0
                     self.leaks += 1
                     self.lives -= 1
-                    log(tick, self.side, "LEAK", "FORT", e.enemy_id, "-1 LIFE")
+                    trip = tick + 1 - self.spawn_tick.get(e.enemy_id, tick)
+                    self.trip_total += trip
+                    if self.first_arrival is None:
+                        self.first_arrival = tick + 1
+                    log(tick, self.side, "LEAK", "FORT", e.enemy_id, f"-1 LIFE · {trip}T")
                     break
 
         if self.lives <= 0:
@@ -383,9 +398,8 @@ class Board:
             self.last_shots.append({
                 "tower": tower.tower_id, "tr": tower.pos[0], "tc": tower.pos[1],
                 "enemy": target.enemy_id, "er": target.pos[0], "ec": target.pos[1],
-                "nr": target.path[target.path_index + 1][0] if target.path and target.path_index + 1 < len(target.path) else target.pos[0],
-                "nc": target.path[target.path_index + 1][1] if target.path and target.path_index + 1 < len(target.path) else target.pos[1],
-                "p": target.progress, "dmg": dealt, "killed": killed,
+                "nr": self._next_and_frac(target)[0][0], "nc": self._next_and_frac(target)[0][1],
+                "p": round(self._next_and_frac(target)[1], 3), "dmg": dealt, "killed": killed,
             })
             if killed:
                 log(tick, self.side, "KILL", tower.tower_id, target.enemy_id, "+1 KILL")
@@ -394,6 +408,20 @@ class Board:
 
         if self.spawned == len(script) and not self.live_enemies():
             self.finished = True
+
+    def _next_and_frac(self, e: Enemy) -> tuple[tuple[int, int], float]:
+        if e.path and e.path_index + 1 < len(e.path):
+            nxt = e.path[e.path_index + 1]
+            need = self.grid.get_cost(nxt[0], nxt[1])
+            return nxt, min(1.0, e.progress / need)
+        return e.pos, 0.0
+
+    def set_pathfinder(self, pathfinder: str) -> None:
+        if pathfinder not in PATHFINDERS:
+            raise ValueError("unknown pathfinder")
+        self.pathfinder = pathfinder
+        self._route_cache = None
+        self.reroute()
 
     def remaining(self, script_len: int) -> int:
         return (script_len - self.spawned) + len(self.live_enemies())
@@ -404,6 +432,13 @@ class Board:
         for r in range(self.grid.rows):
             rows.append("".join(chars[self.grid.get_cell(r, c)] for c in range(self.grid.cols)))
         return rows
+
+    def _enemy_json(self, e: Enemy) -> dict:
+        (nr, nc), frac = self._next_and_frac(e)
+        return {"id": e.enemy_id, "r": e.pos[0], "c": e.pos[1], "nr": nr, "nc": nc,
+                "p": round(frac, 3), "hp": e.hp, "max": e.max_hp, "speed": e.speed_cells_per_tick,
+                "mud": self.grid.get_cell(nr, nc) == MUD,
+                "path": [list(p) for p in (e.path[e.path_index:] if e.path else [])]}
 
     def to_json(self, script_len: int) -> dict:
         route = self.route()
@@ -424,13 +459,10 @@ class Board:
                  "dmg": t.damage_dealt, "shots": t.shots_fired, "range": t.range_cells}
                 for t in self.towers
             ],
-            "enemies": [
-                {"id": e.enemy_id, "r": e.pos[0], "c": e.pos[1],
-                 "nr": e.path[e.path_index + 1][0] if e.path and e.path_index + 1 < len(e.path) else e.pos[0],
-                 "nc": e.path[e.path_index + 1][1] if e.path and e.path_index + 1 < len(e.path) else e.pos[1],
-                 "p": round(e.progress, 3), "hp": e.hp, "max": e.max_hp, "speed": e.speed_cells_per_tick}
-                for e in self.live_enemies()
-            ],
+            "enemies": [self._enemy_json(e) for e in self.live_enemies()],
+            "pathfinder": self.pathfinder,
+            "first_arrival": self.first_arrival,
+            "avg_trip": round(self.trip_total / self.leaks, 1) if self.leaks else None,
             "shots": self.last_shots,
             "route": {
                 "found": route.found,
@@ -445,20 +477,23 @@ class Board:
 class DuelGame:
 
     def __init__(self, map_id: str = "seeded", wave_id: str = "balanced", seed: int = 42069,
-                 pathfinder: str = "astar", policy_a: str = "first_in_range", policy_b: str = "weakest_hp") -> None:
-        if pathfinder not in PATHFINDERS:
-            raise ValueError("unknown pathfinder")
+                 pathfinder: str = "astar", policy_a: str = "first_in_range", policy_b: str = "weakest_hp",
+                 pathfinder_a: str | None = None, pathfinder_b: str | None = None) -> None:
+        pathfinder_a = pathfinder_a or pathfinder
+        pathfinder_b = pathfinder_b or pathfinder
+        for pf in (pathfinder_a, pathfinder_b):
+            if pf not in PATHFINDERS:
+                raise ValueError("unknown pathfinder")
         for p in (policy_a, policy_b):
             get_policy(p)
         self.map_id = map_id
         self.wave_id = wave_id
         self.seed = seed
-        self.pathfinder = pathfinder
         self.base_grid, self.map_seed = build_map(map_id, seed)
         self.script, self.wave_starts = build_wave_script(wave_id)
         self.boards = {
-            "a": Board("a", self.base_grid, policy_a, pathfinder, seed),
-            "b": Board("b", self.base_grid, policy_b, pathfinder, seed),
+            "a": Board("a", self.base_grid, policy_a, pathfinder_a, seed),
+            "b": Board("b", self.base_grid, policy_b, pathfinder_b, seed),
         }
         self.tick = 0
         self.phase = "setup"
@@ -477,6 +512,12 @@ class DuelGame:
     def set_policy(self, side: str, policy: str) -> None:
         get_policy(policy)
         self.boards[side].policy = policy
+
+    def set_pathfinder(self, side: str, pathfinder: str) -> str:
+        if self.phase != "setup":
+            return "not_setup"
+        self.boards[side].set_pathfinder(pathfinder)
+        return "ok"
 
     def place(self, side: str, kind: str, r: int, c: int) -> str:
         if self.phase == "over":
@@ -503,6 +544,10 @@ class DuelGame:
             return "goal_unreachable"
         self.phase = "battle"
         self._log(0, "", "WAVE", "SYS", "Battle begins", "")
+        for side in ("a", "b"):
+            b = self.boards[side]
+            r = b.route()
+            self._log(0, side, "ROUTE", PATHFINDER_LABELS[b.pathfinder], f"{r.nodes_expanded} cells explored", f"COST {r.cost:g}")
         return "ok"
 
     def step(self, n: int = 1) -> None:
@@ -535,6 +580,10 @@ class DuelGame:
             self.winner = "draw"
             self.reason = "equal_lives_and_kills"
         self.phase = "over"
+        arrivals = []
+        for bd in (a, b):
+            arrivals.append(f"{PATHFINDER_LABELS[bd.pathfinder]} " + (f"T{bd.first_arrival}" if bd.first_arrival else "none"))
+        self._log(self.tick, "", "RACE", "SYS", "1st arrival: " + " vs ".join(arrivals), "")
         label = "DRAW" if self.winner == "draw" else SIDE_NAMES[self.winner].split()[0] + " VICTORY"
         self._log(self.tick, "", "END", "SYS", label, f"{a.lives} : {b.lives}")
 
@@ -558,7 +607,6 @@ class DuelGame:
             "map_seed": self.map_seed,
             "wave_preset": self.wave_id,
             "seed": self.seed,
-            "pathfinder": self.pathfinder,
             "phase": self.phase,
             "tick": self.tick,
             "wave": self.current_wave(),
@@ -580,7 +628,7 @@ class DuelGame:
 
 def benchmark_board(grid: GridGraph, repeats: int = 5) -> list[dict]:
     rows = []
-    for key in ("bfs", "dijkstra", "astar"):
+    for key in PATHFINDERS:
         times = []
         res = None
         for _ in range(repeats):

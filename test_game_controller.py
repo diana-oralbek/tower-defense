@@ -147,6 +147,49 @@ class TestLiveRerouting(unittest.TestCase):
         self.assertTrue(slow.reached_goal)
 
 
+class TestMudAndRace(unittest.TestCase):
+    def _trip(self, rows: list[str], pathfinder: str = "astar") -> int:
+        g = corridor_game(rows)
+        for side in ("a", "b"):
+            g.boards[side].pathfinder = pathfinder
+        g.script = [(0, "x", 999, 1.0)]
+        g.wave_starts = [0]
+        g.start()
+        g.step(200)
+        return g.boards["a"].first_arrival
+
+    def test_mud_slows_movement_by_its_cost(self) -> None:
+        grass = self._trip(["S........G"])
+        mud = self._trip(["S~~~~~~~~G"])
+        self.assertEqual(grass, 9)
+        self.assertEqual(mud, 8 * 5 + 1)
+
+    def test_each_side_uses_its_own_pathfinder(self) -> None:
+        g = gc.DuelGame("mud_trap", seed=1, pathfinder_a="bfs", pathfinder_b="astar")
+        self.assertEqual(g.boards["a"].route().cost, 56.0)
+        self.assertEqual(g.boards["b"].route().cost, 20.0)
+        self.assertEqual(g.set_pathfinder("a", "dijkstra"), "ok")
+        self.assertEqual(g.boards["a"].route().cost, 20.0)
+        g.start()
+        self.assertEqual(g.set_pathfinder("a", "bfs"), "not_setup")
+
+    def test_weighted_search_wins_the_race_through_mud(self) -> None:
+        g = gc.DuelGame("mud_trap", "balanced", 1, pathfinder_a="bfs", pathfinder_b="astar")
+        g.step(3000)
+        bfs_board, astar_board = g.boards["a"], g.boards["b"]
+        self.assertLess(astar_board.first_arrival, bfs_board.first_arrival)
+        self.assertTrue(any(e.kind == "RACE" for e in g.log))
+
+    def test_enemy_json_progress_is_normalised(self) -> None:
+        g = corridor_game(["S~~~~G"])
+        g.start()
+        g.step(3)
+        e = g.to_json()["boards"]["a"]["enemies"][0]
+        self.assertTrue(0.0 <= e["p"] <= 1.0)
+        self.assertTrue(e["mud"])
+        self.assertEqual(e["path"][0], [e["r"], e["c"]])
+
+
 class TestDuel(unittest.TestCase):
     def _play(self, seed: int) -> dict:
         g = gc.DuelGame("seeded", "balanced", seed, "astar", "first_in_range", "seeded_random")
@@ -196,6 +239,57 @@ class TestDuel(unittest.TestCase):
         self.assertLess(rows["bfs"]["hops"], rows["dijkstra"]["hops"])
 
 
+class TestExtraPathfinders(unittest.TestCase):
+    def _valid(self, grid, path) -> None:
+        self.assertEqual(path[0], grid.start)
+        self.assertEqual(path[-1], grid.goal)
+        for (r0, c0), (r1, c1) in zip(path, path[1:]):
+            self.assertEqual(abs(r0 - r1) + abs(c0 - c1), 1)
+            self.assertFalse(grid.is_blocked(r1, c1))
+
+    def test_paths_are_valid_on_every_map(self) -> None:
+        for map_id in ("seeded", "mud_trap", "open_field"):
+            grid = gc.DuelGame(map_id, seed=42069).base_grid
+            for key, fn in gc.PATHFINDERS.items():
+                res = fn(grid, grid.start, grid.goal)
+                self.assertTrue(res.found, (map_id, key))
+                self._valid(grid, res.path)
+                self.assertEqual(res.cost, sum(grid.get_cost(r, c) for r, c in res.path[1:]))
+
+    def test_bellman_ford_matches_dijkstra(self) -> None:
+        for map_id in ("seeded", "mud_trap", "open_field"):
+            grid = gc.DuelGame(map_id, seed=7).base_grid
+            bf = gc.PATHFINDERS["bellman_ford"](grid, grid.start, grid.goal)
+            dj = gc.PATHFINDERS["dijkstra"](grid, grid.start, grid.goal)
+            self.assertEqual(bf.cost, dj.cost)
+            self.assertGreater(bf.nodes_expanded, dj.nodes_expanded)
+
+    def test_greedy_is_fast_but_not_optimal_in_mud(self) -> None:
+        grid = gc.DuelGame("mud_trap", seed=1).base_grid
+        greedy = gc.PATHFINDERS["greedy"](grid, grid.start, grid.goal)
+        astar = gc.PATHFINDERS["astar"](grid, grid.start, grid.goal)
+        self.assertLess(greedy.nodes_expanded, astar.nodes_expanded)
+        self.assertGreater(greedy.cost, astar.cost)
+
+    def test_dfs_finds_a_path_but_not_the_shortest(self) -> None:
+        grid = gc.DuelGame("open_field", seed=1).base_grid
+        d = gc.PATHFINDERS["dfs"](grid, grid.start, grid.goal)
+        b = gc.PATHFINDERS["bfs"](grid, grid.start, grid.goal)
+        self.assertGreater(len(d.path), len(b.path))
+
+    def test_unreachable_and_start_equals_goal(self) -> None:
+        grid = gc.DuelGame("sealed_goal", seed=1).base_grid
+        for key in ("greedy", "dfs", "bellman_ford"):
+            fn = gc.PATHFINDERS[key]
+            res = fn(grid, grid.start, grid.goal)
+            self.assertFalse(res.found)
+            self.assertEqual(res.path, [])
+            same = fn(grid, grid.start, grid.start)
+            self.assertTrue(same.found)
+            self.assertEqual(same.path, [grid.start])
+            self.assertEqual(same.cost, 0.0)
+
+
 class TestServer(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -241,7 +335,7 @@ class TestServer(unittest.TestCase):
         self.assertEqual(st["phase"], "over")
         self.assertIn(st["winner"], ("a", "b", "draw"))
         status, bench = self.call("benchmark", {"side": "a"})
-        self.assertEqual([r["algo"] for r in bench["rows"]], ["bfs", "dijkstra", "astar"])
+        self.assertEqual([r["algo"] for r in bench["rows"]], ["bfs", "dijkstra", "astar", "greedy", "dfs", "bellman_ford"])
 
     def test_bad_requests(self) -> None:
         status, _ = self.call("new", {"map": "nope"})
