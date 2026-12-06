@@ -21,6 +21,12 @@ TOWER_COOLDOWN = 2
 MAX_SHOTS_PER_TICK = 6
 LOG_LIMIT = 80
 
+SCORE_FORTRESS_HP = 10
+SCORE_DINO_DEATH = -4
+SCORE_FIRST_HIT_CAP = 120
+SCORE_DESTROY_BONUS = 150
+SCORE_KILL_SPEED_CAP = 400
+
 PATHFINDERS = {"bfs": bfs, "dijkstra": dijkstra, "astar": astar,
                "greedy": greedy_best_first, "dfs": dfs, "bellman_ford": bellman_ford}
 PATHFINDER_LABELS = {"bfs": "BFS", "dijkstra": "Dijkstra", "astar": "A*",
@@ -94,6 +100,7 @@ FIXED_MAPS = {
 
 MAP_LABELS = [
     ("seeded", "Seeded maze"),
+    ("mirrored", "Mirrored (synced)"),
     ("mud_trap", "Mud trap"),
     ("open_field", "Open field"),
     ("sealed_goal", "Sealed goal (edge case)"),
@@ -129,7 +136,7 @@ def grid_from_rows(rows: list[str]) -> GridGraph:
 def build_map(map_id: str, seed: int) -> tuple[GridGraph, int]:
     if map_id in FIXED_MAPS:
         return grid_from_rows(FIXED_MAPS[map_id]), seed
-    if map_id != "seeded":
+    if map_id not in ("seeded", "mirrored"):
         raise ValueError("unknown map")
     map_seed = seed
     for _ in range(200):
@@ -217,6 +224,7 @@ class Board:
         self.spawned = 0
         self.spawn_tick: dict[str, int] = {}
         self.first_arrival = None
+        self.fall_tick: int | None = None
         self.trip_total = 0
         self.finished = False
         self.last_shots: list[dict] = []
@@ -362,8 +370,9 @@ class Board:
 
         if self.lives <= 0:
             self.lives = 0
+            self.fall_tick = tick + 1
             self.finished = True
-            log(tick, self.side, "FALL", "SYS", "Fortress has fallen", "")
+            log(tick, self.side, "FALL", "SYS", f"Fortress destroyed T{self.fall_tick}", "")
             return
 
         active = self.live_enemies()
@@ -440,6 +449,32 @@ class Board:
                 "mud": self.grid.get_cell(nr, nc) == MUD,
                 "path": [list(p) for p in (e.path[e.path_index:] if e.path else [])]}
 
+    def algo_score(self) -> dict:
+        fortress_dmg = INITIAL_LIVES - self.lives
+        dmg_pts = fortress_dmg * SCORE_FORTRESS_HP
+        deaths = self.kills
+        death_pts = deaths * SCORE_DINO_DEATH
+        first_hit_pts = max(0, SCORE_FIRST_HIT_CAP - self.first_arrival) if self.first_arrival is not None else 0
+        destroyed = self.lives == 0
+        destroy_pts = (
+            SCORE_DESTROY_BONUS + max(0, SCORE_KILL_SPEED_CAP - self.fall_tick)
+            if (destroyed and self.fall_tick is not None)
+            else 0
+        )
+        total = dmg_pts + death_pts + first_hit_pts + destroy_pts
+        return {
+            "total": total,
+            "fortress_dmg": fortress_dmg,
+            "dmg_pts": dmg_pts,
+            "deaths": deaths,
+            "death_pts": death_pts,
+            "first_arrival": self.first_arrival,
+            "first_hit_pts": first_hit_pts,
+            "destroyed": destroyed,
+            "fall_tick": self.fall_tick,
+            "destroy_pts": destroy_pts,
+        }
+
     def to_json(self, script_len: int) -> dict:
         route = self.route()
         return {
@@ -462,6 +497,8 @@ class Board:
             "enemies": [self._enemy_json(e) for e in self.live_enemies()],
             "pathfinder": self.pathfinder,
             "first_arrival": self.first_arrival,
+            "fall_tick": self.fall_tick,
+            "score": self.algo_score(),
             "avg_trip": round(self.trip_total / self.leaks, 1) if self.leaks else None,
             "shots": self.last_shots,
             "route": {
@@ -506,6 +543,12 @@ class DuelGame:
         if len(self.log) > LOG_LIMIT:
             self.log = self.log[-LOG_LIMIT:]
 
+    def is_mirrored(self) -> bool:
+        return self.map_id == "mirrored"
+
+    def _other_side(self, side: str) -> str:
+        return "b" if side == "a" else "a"
+
     def goal_reachable(self) -> bool:
         return bfs(self.base_grid, self.base_grid.start, self.base_grid.goal, record_visited=False).found
 
@@ -519,23 +562,49 @@ class DuelGame:
         self.boards[side].set_pathfinder(pathfinder)
         return "ok"
 
+    def check_placement(self, side: str, kind: str, r: int, c: int) -> str:
+        if self.phase == "over":
+            return "game_over"
+        reason = self.boards[side].check_placement(kind, r, c)
+        if reason != "ok" or not self.is_mirrored():
+            return reason
+        return self.boards[self._other_side(side)].check_placement(kind, r, c)
+
     def place(self, side: str, kind: str, r: int, c: int) -> str:
         if self.phase == "over":
             return "game_over"
-        board = self.boards[side]
-        reason, rerouted = board.place(kind, r, c)
-        if reason == "ok":
-            self._log(self.tick, side, "BUILD", side.upper(), f"{kind.upper()} at ({r},{c})", f"-{BUILD_COSTS[kind]}G")
-            if self.phase == "battle" and rerouted:
-                self._log(self.tick, side, "ROUTE", "SYS", f"{rerouted} enemies re-routed", "")
-        elif self.phase == "battle":
-            self._log(self.tick, side, "DENY", side.upper(), REASONS[reason], f"({r},{c})")
-        return reason
+        if self.is_mirrored():
+            reason = self.check_placement(side, kind, r, c)
+            if reason != "ok":
+                if self.phase == "battle":
+                    self._log(self.tick, side, "DENY", side.upper(), REASONS[reason], f"({r},{c})")
+                return reason
+            targets = (side, self._other_side(side))
+        else:
+            targets = (side,)
+
+        last_reason = "ok"
+        for s in targets:
+            board = self.boards[s]
+            reason, rerouted = board.place(kind, r, c)
+            last_reason = reason
+            if reason == "ok":
+                self._log(self.tick, s, "BUILD", s.upper(), f"{kind.upper()} at ({r},{c})", f"-{BUILD_COSTS[kind]}G")
+                if self.phase == "battle" and rerouted:
+                    self._log(self.tick, s, "ROUTE", "SYS", f"{rerouted} enemies re-routed", "")
+            elif self.phase == "battle":
+                self._log(self.tick, s, "DENY", s.upper(), REASONS[reason], f"({r},{c})")
+        return last_reason
 
     def remove(self, side: str, r: int, c: int) -> str:
         if self.phase != "setup":
             return "not_setup"
-        return self.boards[side].remove(r, c)
+        if not self.is_mirrored():
+            return self.boards[side].remove(r, c)
+        reason = self.boards[side].remove(r, c)
+        if reason == "ok":
+            self.boards[self._other_side(side)].remove(r, c)
+        return reason
 
     def start(self) -> str:
         if self.phase != "setup":
@@ -570,22 +639,30 @@ class DuelGame:
     def _finish(self) -> None:
         a = self.boards["a"]
         b = self.boards["b"]
-        if a.lives != b.lives:
-            self.winner = "a" if a.lives > b.lives else "b"
-            self.reason = "more_lives_left"
-        elif a.kills != b.kills:
-            self.winner = "a" if a.kills > b.kills else "b"
-            self.reason = "more_kills_tiebreaker"
+        sa = a.algo_score()
+        sb = b.algo_score()
+        if sa["total"] != sb["total"]:
+            self.winner = "a" if sa["total"] > sb["total"] else "b"
+            if sa["destroyed"] != sb["destroyed"]:
+                self.reason = "fortress_destroyed"
+            elif sa["destroyed"] and sb["destroyed"] and a.fall_tick != b.fall_tick:
+                self.reason = "faster_fortress_kill"
+            else:
+                self.reason = "higher_algo_score"
         else:
             self.winner = "draw"
-            self.reason = "equal_lives_and_kills"
+            self.reason = "equal_algo_score"
         self.phase = "over"
         arrivals = []
         for bd in (a, b):
             arrivals.append(f"{PATHFINDER_LABELS[bd.pathfinder]} " + (f"T{bd.first_arrival}" if bd.first_arrival else "none"))
         self._log(self.tick, "", "RACE", "SYS", "1st arrival: " + " vs ".join(arrivals), "")
-        label = "DRAW" if self.winner == "draw" else SIDE_NAMES[self.winner].split()[0] + " VICTORY"
-        self._log(self.tick, "", "END", "SYS", label, f"{a.lives} : {b.lives}")
+        if self.winner == "draw":
+            label = "DRAW"
+        else:
+            win_bd = self.boards[self.winner]
+            label = f"{PATHFINDER_LABELS[win_bd.pathfinder]} ({SIDE_NAMES[self.winner].split()[0]}) VICTORY"
+        self._log(self.tick, "", "END", "SYS", label, f"{sa['total']} : {sb['total']} PTS")
 
     def current_wave(self) -> int:
         w = 0
@@ -604,6 +681,7 @@ class DuelGame:
         n = len(self.script)
         return {
             "map": self.map_id,
+            "mirrored": self.is_mirrored(),
             "map_seed": self.map_seed,
             "wave_preset": self.wave_id,
             "seed": self.seed,

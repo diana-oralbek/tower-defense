@@ -49,11 +49,22 @@ async function api(route, body) {
   return data;
 }
 
+function recordLastDuel(next) {
+  if (next.phase === "over" && next.winner) {
+    S.lastDuel = {
+      winner: next.winner,
+      algo: next.winner === "draw" ? null : PF_LABEL[next.boards[next.winner].pathfinder],
+      a: next.boards.a.score.total,
+      b: next.boards.b.score.total,
+    };
+  }
+}
+
 function setState(next) {
   S.prev = S.state;
   S.state = next;
   S.checkCache.clear();
-  if (next.phase === "over" && next.winner) S.lastDuel = { winner: next.winner, a: next.boards.a.lives, b: next.boards.b.lives };
+  recordLastDuel(next);
   renderHud();
   maybeBenchmark();
 }
@@ -354,9 +365,9 @@ function drawSearchTag(ctx, side, st, b, anim, ap) {
   if (anim && ap && !ap.done) {
     text = ap.searching ? `${anim.algo} · SEARCHING · ${ap.vN} CELLS` : `${anim.algo} · ${anim.expanded} CELLS · BUILDING PATH ${ap.pN}/${anim.path.length}`;
   } else {
-    text = `${PF_LABEL[b.pathfinder]} · ${b.route.expanded} CELLS · COST ${b.route.cost}`;
+    text = `${PF_LABEL[b.pathfinder]} · ${b.route.expanded} CELLS · COST ${b.route.cost} · ${b.score.total} PTS`;
     color = "#A9B4AA";
-    if (b.first_arrival) text += ` · 1ST ARRIVAL T${b.first_arrival}`;
+    if (b.first_arrival) text += ` · 1ST T${b.first_arrival}`;
   }
   ctx.font = "10px 'IBM Plex Mono', monospace";
   const w = Math.ceil(ctx.measureText(text).width) + 16;
@@ -395,11 +406,20 @@ function label(ctx, text, x, y, color, size, align = "left") {
 }
 
 function drawHover(ctx, side, b) {
-  const h = S.hover[side];
+  let h = S.hover[side];
+  let kind = S.sel[side];
+  let mirroredGhost = false;
+  if (!h && S.state.mirrored && S.state.phase !== "over") {
+    const other = side === "a" ? "b" : "a";
+    if (S.hover[other] && S.sel[other]) {
+      h = S.hover[other];
+      kind = S.sel[other];
+      mirroredGhost = true;
+    }
+  }
   if (!h) return;
   const g = geom();
   const [x, y] = cellXY(side, h.r, h.c);
-  const kind = S.sel[side];
   if (kind && S.state.phase !== "over") {
     const ok = h.check ? h.check.ok : null;
     if (ok === false) {
@@ -409,11 +429,11 @@ function drawHover(ctx, side, b) {
       tile(ctx, x, y, g.t, "rgba(75,89,66,0.85)", "#E8C775");
       if (kind === "tower") {
         ctx.globalAlpha = 0.5; drawSprite(ctx, SPRITES.tower, x + 8, y - 4, 2, side); ctx.globalAlpha = 1;
-        ring(ctx, side, h.r, h.c, S.cfg.tower_range, 0.7);
+        ring(ctx, side, h.r, h.c, S.cfg.tower_range, mirroredGhost ? 0.45 : 0.7);
       } else label(ctx, "+", x + g.t / 2, y + g.t / 2 + 5, "#FFE0A0", 14, "center");
     }
-    if (h.check) tooltip(ctx, h.check.message, h.check.ok ? "#ECD28C" : "#EFA394", x, y, g);
-  } else {
+    if (h.check && !mirroredGhost) tooltip(ctx, h.check.message, h.check.ok ? "#ECD28C" : "#EFA394", x, y, g);
+  } else if (!mirroredGhost) {
     const t = b.towers.find((t2) => t2.r === h.r && t2.c === h.c);
     ctx.strokeStyle = "rgba(233,232,217,0.6)"; ctx.lineWidth = 1; ctx.strokeRect(x + 1.5, y + 1.5, g.t - 3, g.t - 3);
     if (t) tooltip(ctx, `${t.id} · ${t.dmg} DMG · ${t.shots} SHOTS`, "#ECD28C", x, y, g);
@@ -437,15 +457,20 @@ function tooltip(ctx, text, color, cx, cy, g) {
 }
 
 function drawBanner(ctx, side, st, b) {
-  let text = null, color = "#E5CE8F", sub = null;
+  let text = null, color = "#E5CE8F", sub = null, sub2 = null;
   if (!st.goal_reachable) { text = "GOAL UNREACHABLE"; color = "#EFA394"; sub = "BFS · DIJKSTRA · A* FOUND NO PATH"; }
   else if (st.phase === "over") {
     if (st.winner === "draw") { text = "DRAW"; }
-    else if (st.winner === side) { text = "VICTORY"; color = SIDE[side].color; }
-    else { text = "DEFEAT"; color = "#9aa39c"; }
-    sub = `${PF_LABEL[b.pathfinder]} · ${b.lives} LIVES · ${b.kills} KILLS · 1ST ARRIVAL ${b.first_arrival ? "T" + b.first_arrival : "—"}`;
-  } else if (b.finished && b.lives === 0) { text = "FORTRESS FALLEN"; color = "#EFA394"; }
-  else if (st.phase === "setup") {
+    else if (st.winner === side) { text = `${PF_LABEL[b.pathfinder]} VICTORY`; color = SIDE[side].color; }
+    else { text = `${PF_LABEL[b.pathfinder]} DEFEAT`; color = "#9aa39c"; }
+    const sc = b.score;
+    const hitTag = sc.fall_tick ? `FALL T${sc.fall_tick}` : (sc.first_arrival ? `1ST T${sc.first_arrival}` : "NO HIT");
+    sub = `SCORE ${sc.total} PTS · ${sc.fortress_dmg} DMG · ${sc.deaths} LOST · ${hitTag}`;
+    sub2 = `DMG ${sc.dmg_pts >= 0 ? "+" : ""}${sc.dmg_pts} · LOST ${sc.death_pts} · 1ST +${sc.first_hit_pts}${sc.destroy_pts ? ` · KILL +${sc.destroy_pts}` : ""}`;
+  } else if (b.finished && b.lives === 0) {
+    text = "FORTRESS DESTROYED"; color = SIDE[side].color;
+    sub = `${PF_LABEL[b.pathfinder]} · FALL T${b.fall_tick} · ${b.score.total} PTS`;
+  } else if (st.phase === "setup") {
     const cx = BOARD_W / 2;
     ctx.fillStyle = "rgba(48,47,37,0.92)"; ctx.fillRect(cx - 95, 344, 190, 22);
     ctx.strokeStyle = "#8E8057"; ctx.strokeRect(cx - 94.5, 344.5, 189, 21);
@@ -454,11 +479,12 @@ function drawBanner(ctx, side, st, b) {
   }
   if (!text) return;
   ctx.fillStyle = "rgba(17,28,27,0.72)"; ctx.fillRect(8, 5, 660, 370);
-  const w = 360, x = BOARD_W / 2 - w / 2, y = 150;
-  ctx.fillStyle = "#302F25"; ctx.fillRect(x, y, w, sub ? 76 : 56);
-  ctx.strokeStyle = "#8E8057"; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, (sub ? 76 : 56) - 1);
+  const w = 430, h = sub2 ? 96 : (sub ? 76 : 56), x = BOARD_W / 2 - w / 2, y = 140;
+  ctx.fillStyle = "#302F25"; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = "#8E8057"; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
   label(ctx, text, BOARD_W / 2, y + 38, color, 22, "center");
-  if (sub) { ctx.font = "10px 'IBM Plex Mono', monospace"; ctx.fillStyle = "#A2ACA6"; ctx.textAlign = "center"; ctx.fillText(sub, BOARD_W / 2, y + 62); }
+  if (sub) { ctx.font = "10px 'IBM Plex Mono', monospace"; ctx.fillStyle = "#C8D0C9"; ctx.textAlign = "center"; ctx.fillText(sub, BOARD_W / 2, y + 60); }
+  if (sub2) { ctx.font = "9px 'IBM Plex Mono', monospace"; ctx.fillStyle = "#8FA095"; ctx.textAlign = "center"; ctx.fillText(sub2, BOARD_W / 2, y + 80); }
 }
 
 function spawnFx(state, prevState) {
@@ -514,6 +540,8 @@ function drawFx(ctx, side, now) {
 function renderHud() {
   const st = S.state;
   if (!st) return;
+  $(".status-left .mode").textContent = st.mirrored ? "SYNCED MIRROR MAP" : "MIRRORED MAP";
+  $(".status-left .mode").classList.toggle("gold", Boolean(st.mirrored));
   $("#st-wave").textContent = `${pad(st.wave, 2)} / ${pad(st.waves, 2)}`;
   $("#st-tick").innerHTML = `TICK&nbsp; ${pad(st.tick, 4)}`;
   const ra = st.boards.a.remaining, rb = st.boards.b.remaining;
@@ -628,9 +656,9 @@ function renderLastDuel() {
   const n = $("#ld-name"), sc = $("#ld-score");
   if (!S.lastDuel) { n.textContent = "—"; n.className = "ld-name"; sc.textContent = "– : –"; return; }
   const d = S.lastDuel;
-  n.textContent = d.winner === "draw" ? "DRAW" : `${SIDE[d.winner].label} VICTORY`;
+  n.textContent = d.winner === "draw" ? "DRAW" : `${d.algo} · ${SIDE[d.winner].label} WINS`;
   n.className = `ld-name ${d.winner === "draw" ? "" : d.winner}`;
-  sc.textContent = `${d.a} : ${d.b}`;
+  sc.textContent = `${d.a} : ${d.b} PTS`;
 }
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
@@ -679,6 +707,12 @@ function toast(msg, good = false) {
   S.toastTimer = setTimeout(() => el.classList.add("hidden"), 1800);
 }
 
+function defaultHintText(side) {
+  const kind = S.sel[side];
+  const syncNote = S.state && S.state.mirrored ? " (SYNCS TO BOTH)" : "";
+  return kind ? `${kind.toUpperCase()} SELECTED · CLICK A GRASS CELL TO PLACE${syncNote}` : `HOVER TO INSPECT · CLICK CARD, THEN CELL${syncNote}`;
+}
+
 function selectKind(side, kind) {
   S.sel[side] = kind;
   S.activeSide = side;
@@ -687,7 +721,7 @@ function selectKind(side, kind) {
   renderHud();
   const hint = $(`[data-hint="${side}"]`);
   hint.className = "hint";
-  hint.textContent = kind ? `${kind.toUpperCase()} SELECTED · CLICK A GRASS CELL TO PLACE` : "HOVER TO INSPECT · CLICK CARD, THEN CELL";
+  hint.textContent = defaultHintText(side);
 }
 
 async function newGame() {
@@ -702,6 +736,11 @@ async function newGame() {
   S.state = null;
   setState(await api("new", body));
   S.prev = null;
+  for (const side of ["a", "b"]) {
+    const hint = $(`[data-hint="${side}"]`);
+    hint.className = "hint";
+    hint.textContent = defaultHintText(side);
+  }
 }
 
 async function beginBattle(autoRun) {
@@ -733,7 +772,7 @@ async function doStep() {
     spawnFx(next, before);
     if (next.phase === "over") {
       S.running = false;
-      S.lastDuel = { winner: next.winner, a: next.boards.a.lives, b: next.boards.b.lives };
+      recordLastDuel(next);
       renderHud();
     }
   } catch (e) { toast(e.message); S.running = false; }
@@ -760,8 +799,11 @@ async function placeAt(side, r, c) {
   S.prev = keepPrev;
   if (!res.result.ok) { toast(res.result.message); flashHint(side, res.result.message, false); }
   else {
-    flashHint(side, `${kind.toUpperCase()} BUILT · ${res.boards[side].gold}G LEFT`, true);
-    if (res.phase === "battle") startRouteAnim(side, true);
+    flashHint(side, `${kind.toUpperCase()} BUILT${res.mirrored ? " ON BOTH" : ""} · ${res.boards[side].gold}G LEFT`, true);
+    if (res.phase === "battle") {
+      startRouteAnim(side, true);
+      if (res.mirrored) startRouteAnim(side === "a" ? "b" : "a", true);
+    }
   }
   refreshCheck(side);
 }
@@ -771,7 +813,7 @@ async function removeAt(side, r, c) {
   setState(res);
   S.prev = keepPrev;
   if (!res.result.ok) flashHint(side, res.result.message, false);
-  else flashHint(side, "SOLD · GOLD REFUNDED", true);
+  else flashHint(side, res.mirrored ? "SOLD ON BOTH · GOLD REFUNDED" : "SOLD · GOLD REFUNDED", true);
 }
 function flashHint(side, text, good) {
   const hint = $(`[data-hint="${side}"]`);
