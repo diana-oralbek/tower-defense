@@ -62,6 +62,42 @@ class TestPlacementRules(unittest.TestCase):
         g.start()
         self.assertEqual(g.remove("a", 0, 0), "not_setup")
 
+    def test_mirrored_map_syncs_place_remove_and_checks_both_boards(self) -> None:
+        g = gc.DuelGame("mirrored", seed=42, pathfinder_a="astar", pathfinder_b="bfs")
+        self.assertTrue(g.is_mirrored())
+        # Find an empty grass cell away from start/goal
+        r, c = 0, 0
+        while g.base_grid.get_cell(r, c) != EMPTY or (r, c) in (g.base_grid.start, g.base_grid.goal):
+            c += 1
+        # Place on right board -> mirrors automatically to left board
+        self.assertEqual(g.place("b", "tower", r, c), "ok")
+        self.assertEqual(g.boards["a"].grid.get_cell(r, c), TOWER)
+        self.assertEqual(g.boards["b"].grid.get_cell(r, c), TOWER)
+        self.assertEqual(len(g.boards["a"].towers), 1)
+        self.assertEqual(len(g.boards["b"].towers), 1)
+        self.assertEqual(g.boards["a"].gold, gc.STARTING_GOLD - gc.BUILD_COSTS["tower"])
+        self.assertEqual(g.boards["b"].gold, gc.STARTING_GOLD - gc.BUILD_COSTS["tower"])
+        # Algorithms remain independent
+        self.assertEqual(g.boards["a"].pathfinder, "astar")
+        self.assertEqual(g.boards["b"].pathfinder, "bfs")
+
+        # Remove on left board -> removes from both and refunds both
+        self.assertEqual(g.remove("a", r, c), "ok")
+        self.assertEqual(g.boards["a"].grid.get_cell(r, c), EMPTY)
+        self.assertEqual(g.boards["b"].grid.get_cell(r, c), EMPTY)
+        self.assertEqual(g.boards["a"].gold, gc.STARTING_GOLD)
+        self.assertEqual(g.boards["b"].gold, gc.STARTING_GOLD)
+
+        # Mid-battle: if an enemy occupies a cell on board A, placing on board B is rejected
+        g.start()
+        g.step(3)
+        enemy_pos = g.boards["a"].live_enemies()[0].pos
+        if enemy_pos not in {e.pos for e in g.boards["b"].live_enemies()}:
+            self.assertEqual(g.check_placement("b", "wall", *enemy_pos), "occupied_by_enemy")
+            self.assertEqual(g.place("b", "wall", *enemy_pos), "occupied_by_enemy")
+            self.assertEqual(g.boards["a"].grid.get_cell(*enemy_pos), EMPTY)
+            self.assertEqual(g.boards["b"].grid.get_cell(*enemy_pos), EMPTY)
+
 
 class TestGoalSealing(unittest.TestCase):
     ROWS = [
@@ -212,13 +248,37 @@ class TestDuel(unittest.TestCase):
         g.step(2000)
         self.assertEqual(g.phase, "over")
         a, b = g.boards["a"], g.boards["b"]
-        if a.lives != b.lives:
-            self.assertEqual(g.winner, "a" if a.lives > b.lives else "b")
+        sa, sb = a.algo_score()["total"], b.algo_score()["total"]
+        if sa != sb:
+            self.assertEqual(g.winner, "a" if sa > sb else "b")
         else:
-            self.assertIn(g.winner, ("a", "b", "draw"))
+            self.assertEqual(g.winner, "draw")
         for board in (a, b):
             if board.lives > 0:
                 self.assertEqual(board.kills + board.leaks, len(g.script))
+
+    def test_algo_victory_rewards_dinos_and_faster_kill(self) -> None:
+        g = gc.DuelGame("mud_trap", "balanced", 1, pathfinder_a="bfs", pathfinder_b="astar")
+        g.step(3000)
+        self.assertEqual(g.phase, "over")
+        self.assertEqual(g.winner, "b")
+        self.assertEqual(g.reason, "faster_fortress_kill")
+        self.assertLess(g.boards["b"].fall_tick, g.boards["a"].fall_tick)
+        self.assertGreater(g.boards["b"].algo_score()["total"], g.boards["a"].algo_score()["total"])
+
+    def test_algo_score_weights_and_draw(self) -> None:
+        g = gc.DuelGame("open_field", "balanced", 11, pathfinder_a="astar", pathfinder_b="astar")
+        g.step(2000)
+        self.assertEqual(g.winner, "draw")
+        self.assertEqual(g.reason, "equal_algo_score")
+
+        g2 = gc.DuelGame("open_field", "balanced", 11, pathfinder_a="astar", pathfinder_b="astar")
+        # Side A has strong defense (hurts its own dinos), Side B has no towers (dinos win easily)
+        for r, c in [(3, 14), (5, 14), (6, 12)]:
+            g2.place("a", "tower", r, c)
+        g2.step(2000)
+        self.assertEqual(g2.winner, "b")
+        self.assertGreater(g2.boards["b"].algo_score()["total"], g2.boards["a"].algo_score()["total"])
 
     def test_leaderboard_is_sorted_by_damage(self) -> None:
         g = gc.DuelGame("open_field", "balanced", 8)
@@ -336,6 +396,21 @@ class TestServer(unittest.TestCase):
         self.assertIn(st["winner"], ("a", "b", "draw"))
         status, bench = self.call("benchmark", {"side": "a"})
         self.assertEqual([r["algo"] for r in bench["rows"]], ["bfs", "dijkstra", "astar", "greedy", "dfs", "bellman_ford"])
+
+    def test_mirrored_mode_over_http(self) -> None:
+        status, cfg = self.call("config")
+        self.assertEqual(status, 200)
+        self.assertIn("mirrored", [m["id"] for m in cfg["maps"]])
+        status, st = self.call("new", {"map": "mirrored", "wave": "balanced", "seed": 42})
+        self.assertEqual(status, 200)
+        self.assertTrue(st["mirrored"])
+        r, c = 0, 0
+        while st["boards"]["a"]["cells"][r][c] != ".":
+            c += 1
+        status, st = self.call("place", {"side": "b", "kind": "tower", "r": r, "c": c})
+        self.assertTrue(st["result"]["ok"])
+        self.assertEqual(st["boards"]["a"]["counts"]["tower"], 1)
+        self.assertEqual(st["boards"]["b"]["counts"]["tower"], 1)
 
     def test_bad_requests(self) -> None:
         status, _ = self.call("new", {"map": "nope"})

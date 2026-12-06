@@ -40,9 +40,7 @@ class GameSession:
                 return 200, self.game.to_json()
             if route == "check":
                 side, kind, r, c = _cell_args(body)
-                reason = self.game.boards[side].check_placement(kind, r, c)
-                if self.game.phase == "over":
-                    reason = "game_over"
+                reason = self.game.check_placement(side, kind, r, c)
                 return 200, {"ok": reason == "ok", "reason": reason, "message": gc.REASONS.get(reason, reason)}
             if route == "place":
                 side, kind, r, c = _cell_args(body)
